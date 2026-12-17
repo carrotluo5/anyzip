@@ -303,7 +303,7 @@ pub fn decrypt_file(
     }
 
     fs::create_dir_all(&opts.output_dir)?;
-    let temp_zip = util::unique_temp_path(&opts.output_dir, ".upzip-enc-decrypt-");
+    let temp_zip = util::unique_temp_path(&opts.output_dir, ".anyzip-enc-decrypt-");
     let temp_guard = util::TempGuard::new(temp_zip.clone());
 
     decrypt_stream(input, password, &temp_zip, progress)?;
@@ -331,7 +331,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "upzip-enc-test-decrypt-{tag}-{}-{nanos}",
+            "anyzip-enc-test-decrypt-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();
@@ -373,7 +373,7 @@ mod tests {
         assert!(fs::read_dir(&out_dir).unwrap().all(|entry| {
             let name = entry.unwrap().file_name();
             let name = name.to_string_lossy();
-            !name.starts_with(".upzip-enc-")
+            !name.starts_with(".anyzip-enc-")
         }));
         fs::remove_dir_all(&dir).unwrap();
     }

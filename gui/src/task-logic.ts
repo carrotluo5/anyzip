@@ -17,7 +17,7 @@ export function finishedPercent(status: TaskStatus | null): number | null {
 }
 
 /// Passwords may legitimately start or end with spaces: only "" is invalid,
-/// matching upzip-core / upzip-cli.
+/// matching anyzip-core / anyzip-cli.
 export function isPasswordEmpty(raw: string): boolean {
   return raw.length === 0;
 }

@@ -237,7 +237,7 @@ mod tests {
     #[test]
     fn non_recursive_root_scan_collects_direct_files_only() {
         let dir = std::env::temp_dir().join(format!(
-            "upzip-queue-recursive-{}",
+            "anyzip-queue-recursive-{}",
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(dir.join("sub")).unwrap();
@@ -301,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn processed_file_is_only_saved_when_skip_is_enabled() {
         let dir = std::env::temp_dir().join(format!(
-            "upzip-queue-processed-{}",
+            "anyzip-queue-processed-{}",
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&dir).unwrap();

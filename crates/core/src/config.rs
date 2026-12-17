@@ -21,10 +21,12 @@ use crate::error::ConfigError;
 
 /// File name inside the configuration directory.
 pub const CONFIG_FILE_NAME: &str = "config.json";
-/// Current configuration directory name (product name since v0.3.0).
-pub const CONFIG_DIR_NAME: &str = "upzip";
-/// Pre-v0.3.0 configuration directory name, read only for migration.
-pub const LEGACY_CONFIG_DIR_NAME: &str = "unparanoia";
+/// Current configuration directory name (product name).
+pub const CONFIG_DIR_NAME: &str = "anyzip";
+/// Previous configuration directory name (`upzip`), read for migration.
+pub const LEGACY_CONFIG_DIR_NAME: &str = "upzip";
+/// Pre-v0.4.0 configuration directory name (`unparanoia`), fallback migration.
+pub const LEGACY_UNPARANOIA_DIR_NAME: &str = "unparanoia";
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct ConfigFile {
@@ -72,10 +74,15 @@ fn default_config_dir(name: &str) -> Result<PathBuf, ConfigError> {
 
 /// Directory used for the password library.
 ///
-/// UNPARANOIA_CONFIG_DIR overrides everything; the pre-v0.3.0 PARANOIA_ENC_CONFIG_DIR is
-/// honoured as a fallback for old scripts.
+/// `ANYZIP_CONFIG_DIR` wins; `UPZIP_CONFIG_DIR`, `UNPARANOIA_CONFIG_DIR`, and
+/// `PARANOIA_ENC_CONFIG_DIR` are honoured as fallbacks for older scripts.
 pub fn config_dir() -> Result<PathBuf, ConfigError> {
-    for key in ["UPZIP_CONFIG_DIR", "UNPARANOIA_CONFIG_DIR", "PARANOIA_ENC_CONFIG_DIR"] {
+    for key in [
+        "ANYZIP_CONFIG_DIR",
+        "UPZIP_CONFIG_DIR",
+        "UNPARANOIA_CONFIG_DIR",
+        "PARANOIA_ENC_CONFIG_DIR",
+    ] {
         if let Some(override_dir) = std::env::var_os(key) {
             if !override_dir.is_empty() {
                 return Ok(PathBuf::from(override_dir));
@@ -90,17 +97,23 @@ pub fn config_file_path() -> Result<PathBuf, ConfigError> {
     Ok(config_dir()?.join(CONFIG_FILE_NAME))
 }
 
-/// Pre-v0.3.0 configuration directory, when it exists on this machine.
+/// Previous configuration directory, when it exists on this machine.
 ///
-/// Used to import an old single password (and old settings) once. PARANOIA_ENC_CONFIG_DIR is
-/// honoured here as well so tests and portable installs can point at a legacy tree.
+/// Used to import an older password library and settings once (prefers `upzip`,
+/// falling back to `unparanoia`). `PARANOIA_ENC_CONFIG_DIR` is honoured first
+/// so tests and portable installs can isolate or point at a legacy tree.
 pub fn legacy_config_dir() -> Option<PathBuf> {
     if let Some(override_dir) = std::env::var_os("PARANOIA_ENC_CONFIG_DIR") {
         if !override_dir.is_empty() {
             return Some(PathBuf::from(override_dir));
         }
     }
-    default_config_dir(LEGACY_CONFIG_DIR_NAME).ok()
+    if let Ok(upzip_dir) = default_config_dir(LEGACY_CONFIG_DIR_NAME) {
+        if upzip_dir.exists() {
+            return Some(upzip_dir);
+        }
+    }
+    default_config_dir(LEGACY_UNPARANOIA_DIR_NAME).ok()
 }
 
 fn sanitize(passwords: &mut Vec<String>) {
@@ -154,7 +167,13 @@ pub fn load_passwords() -> Result<Vec<String>, ConfigError> {
     load_passwords_from(&path, legacy.as_deref())
 }
 
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn save_to(path: &Path, passwords: &[String]) -> Result<(), ConfigError> {
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
     let parent = path.parent().ok_or(ConfigError::NoConfigDir)?;
     fs::create_dir_all(parent)?;
     let mut passwords = passwords.to_vec();
@@ -164,14 +183,34 @@ fn save_to(path: &Path, passwords: &[String]) -> Result<(), ConfigError> {
         remembered_password: None,
     };
     let json = serde_json::to_vec_pretty(&payload)?;
-    let temp = path.with_extension("json.tmp");
-    fs::write(&temp, &json)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp = parent.join(format!(
+        ".{CONFIG_FILE_NAME}.tmp-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    let write = (|| -> io::Result<()> {
+        let mut file = fs::File::create(&temp)?;
+        file.write_all(&json)?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temp, fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = write {
+        let _ = fs::remove_file(&temp);
+        return Err(ConfigError::Io(error));
     }
-    fs::rename(&temp, path)?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(ConfigError::Io(error));
+    }
     Ok(())
 }
 
@@ -267,7 +306,7 @@ mod tests {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "upzip-core-test-config-{tag}-{}-{nanos}",
+            "anyzip-core-test-config-{tag}-{}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&dir).unwrap();

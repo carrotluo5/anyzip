@@ -1,18 +1,18 @@
-//! Tauri v2 shell for Upzip (SSEFE v4 decryptor + archive extractor).
+//! Tauri v2 shell for Anyzip (SSEFE v4 decryptor + archive extractor).
 //!
-//! The heavy lifting lives in `upzip-core` (SSEFE v4 decryption) and
-//! `upzip-unpack-core` (detect / batch extract / layout / processed store).
+//! The heavy lifting lives in `anyzip-core` (SSEFE v4 decryption) and
+//! `anyzip-unpack-core` (detect / batch extract / layout / processed store).
 //! This file only owns:
 //!
 //! * the single-flight batch state (running / paused / cancel token / summary),
 //! * the persisted plain-text settings and the plain-text password store bridge,
 //! * the two event streams the React frontend consumes:
-//!   - `upzip://event` — every `TaskEvent` (queued / stage / detected /
+//!   - `anyzip://event` — every `TaskEvent` (queued / stage / detected /
 //!     progress / password_attempt / password_missing / finished / log),
 //!     serialized exactly as the engine emits it (tag = `type`, snake_case);
-//!   - `upzip://done` — the final `Summary` of the batch.
+//!   - `anyzip://done` — the final `Summary` of the batch.
 //!
-//! The password store is kept in plain text by `upzip_core::config`
+//! The password store is kept in plain text by `anyzip_core::config`
 //! (0600 on unix). Passwords are never logged.
 
 use std::fs::OpenOptions;
@@ -26,20 +26,20 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use upzip_core::config::{
+use anyzip_core::config::{
     add_password as core_add_password, clear_passwords as core_clear_passwords, config_dir,
     config_file_path, load_passwords as core_load_passwords,
     remove_password_at as core_remove_password_at,
 };
-use upzip_unpack_core as unpack;
-use upzip_unpack_core::{
+use anyzip_unpack_core as unpack;
+use anyzip_unpack_core::{
     expand_inputs, run_batch, CancelToken, Detection, Engine, PauseGate, ProcessedStore, Settings,
-    SevenZip, Sink, Summary, TaskEvent, TaskStatus, TMP_PREFIX,
+    SevenZip, Sink, Summary, TaskEvent, TaskStatus, LEGACY_TMP_PREFIX, TMP_PREFIX,
 };
 
-pub const EVENT_TASK: &str = "upzip://event";
-pub const EVENT_DONE: &str = "upzip://done";
-pub const EVENT_OPEN_PATHS: &str = "upzip://open-paths";
+pub const EVENT_TASK: &str = "anyzip://event";
+pub const EVENT_DONE: &str = "anyzip://done";
+pub const EVENT_OPEN_PATHS: &str = "anyzip://open-paths";
 
 mod integration;
 mod quick;
@@ -47,9 +47,9 @@ mod updater;
 
 /// Sub-directory of the configuration directory that holds the persistent log.
 const LOG_DIR_NAME: &str = "logs";
-/// Persistent GUI log file name; rotated to upzip.log.1 once it grows
+/// Persistent GUI log file name; rotated to anyzip.log.1 once it grows
 /// past LOG_MAX_BYTES.
-const LOG_FILE_NAME: &str = "upzip.log";
+const LOG_FILE_NAME: &str = "anyzip.log";
 /// Log rotation threshold (2 MiB); exactly one previous file is kept.
 const LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -243,12 +243,60 @@ fn prepare_quick_payload(mut payload: OpenPathsPayload) -> OpenPathsPayload {
     payload
 }
 
+/// Buffers file-open requests delivered before `.setup()` manages `AppState`.
+///
+/// On macOS cold-start "Open With" / Finder double-click, AppKit can emit
+/// `RunEvent::Opened` (`aevt/odoc`) before `.setup()` calls `app.manage(...)`.
+struct EarlyOpenGate {
+    pending: Mutex<Option<Vec<OpenPathsPayload>>>,
+}
+
+impl EarlyOpenGate {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::new(Some(Vec::new())),
+        }
+    }
+
+    fn push_or_take(&self, payload: OpenPathsPayload) -> Option<OpenPathsPayload> {
+        let mut guard = lock(&self.pending);
+        match guard.as_mut() {
+            Some(queue) => {
+                queue.push(payload);
+                None
+            }
+            None => Some(payload),
+        }
+    }
+
+    fn mark_ready_and_drain(&self) -> Vec<OpenPathsPayload> {
+        let mut guard = lock(&self.pending);
+        guard.take().unwrap_or_default()
+    }
+}
+
+fn enqueue_or_route_open(app: &AppHandle, gate: &EarlyOpenGate, payload: OpenPathsPayload) {
+    if payload.paths.is_empty() {
+        return;
+    }
+    if let Some(ready) = gate.push_or_take(payload) {
+        route_incoming_open(app, ready);
+    }
+}
+
 fn route_incoming_open(app: &AppHandle, payload: OpenPathsPayload) {
+    let Some(state) = app.try_state::<AppState>() else {
+        append_log_line(&format!(
+            "外部打开（{}）延后忽略：AppState 尚未初始化",
+            payload.source
+        ));
+        return;
+    };
     let main_visible = app
         .get_webview_window("main")
         .and_then(|win| win.is_visible().ok())
         .unwrap_or(false);
-    let settings = lock(&app.state::<AppState>().settings).clone();
+    let settings = lock(&state.settings).clone();
     if should_route_to_quick(payload.mode, &settings, main_visible) {
         let quick_payload = prepare_quick_payload(payload.clone());
         match quick::deliver_quick_open(app, quick_payload) {
@@ -266,6 +314,13 @@ fn deliver_open_paths(app: &AppHandle, payload: OpenPathsPayload) {
     if payload.paths.is_empty() {
         return;
     }
+    let Some(state) = app.try_state::<AppState>() else {
+        append_log_line(&format!(
+            "外部打开（{}）延后忽略：AppState 尚未初始化",
+            payload.source
+        ));
+        return;
+    };
     append_log_line(&format!(
         "外部打开（{}）：收到 {} 个路径（auto_start={}，layout={}）",
         payload.source,
@@ -273,7 +328,6 @@ fn deliver_open_paths(app: &AppHandle, payload: OpenPathsPayload) {
         payload.auto_start,
         payload.layout.as_deref().unwrap_or("-")
     ));
-    let state = app.state::<AppState>();
     if state.frontend_ready.load(Ordering::SeqCst) {
         if let Err(error) = app.emit(EVENT_OPEN_PATHS, &payload) {
             append_log_line(&format!("推送外部打开路径失败，转入待处理队列：{error}"));
@@ -318,16 +372,18 @@ impl Drop for RunningGuard<'_> {
 
 fn locate_sevenzip() -> Result<SevenZipInfo, String> {
     // Priority matches the CLI: explicit --sevenzip (the GUI has none) >
-    // UPZIP_7Z / UNPARANOIA_7Z environment override > embedded 7-Zip >
-    // automatic search. SevenZip::locate(None) already honours the two env
-    // vars, so when one points at a real file we must not pass the embedded
-    // path: an explicit path is checked before the env vars and would win.
-    let env_override = ["UPZIP_7Z", "UNPARANOIA_7Z"].iter().any(|variable| {
-        std::env::var_os(variable)
-            .filter(|value| !value.is_empty())
-            .map(|value| PathBuf::from(value).is_file())
-            .unwrap_or(false)
-    });
+    // ANYZIP_7Z / UPZIP_7Z / UNPARANOIA_7Z environment override > embedded 7-Zip >
+    // automatic search. SevenZip::locate(None) already honours the env vars,
+    // so when one points at a real file we must not pass the embedded path:
+    // an explicit path is checked before the env vars and would win.
+    let env_override = ["ANYZIP_7Z", "UPZIP_7Z", "UNPARANOIA_7Z"]
+        .iter()
+        .any(|variable| {
+            std::env::var_os(variable)
+                .filter(|value| !value.is_empty())
+                .map(|value| PathBuf::from(value).is_file())
+                .unwrap_or(false)
+        });
     let embedded = if env_override {
         None
     } else {
@@ -335,24 +391,27 @@ fn locate_sevenzip() -> Result<SevenZipInfo, String> {
         // binary; ensure_7z() materializes them into %LOCALAPPDATA% and returns
         // the path. On macOS it returns None and SevenZip::locate falls back to
         // the bundled Resources/binaries/mac/7zz or an installed 7-Zip.
-        match upzip_embedded_7z::ensure_7z() {
+        match anyzip_embedded_7z::ensure_7z() {
             Ok(path) => path,
             Err(error) => {
-                eprintln!("[upzip-gui] 内嵌 7-Zip 初始化失败，回退外部 7-Zip：{error}");
+                eprintln!("[anyzip-gui] 内嵌 7-Zip 初始化失败，回退外部 7-Zip：{error}");
                 None
             }
         }
     };
     let sz = SevenZip::locate(embedded).map_err(|error| {
         format!(
-            "找不到 7-Zip（{error}）。请安装 7-Zip，或设置环境变量 UPZIP_7Z 指向 7zz/7z.exe，\
+            "找不到 7-Zip（{error}）。请安装 7-Zip，或设置环境变量 ANYZIP_7Z 指向 7zz/7z.exe，\
              或把二进制放到应用的 binaries/ 目录。"
         )
     })?;
-    Ok(SevenZipInfo {
-        version: sz.version(),
-        exe: sz.exe,
-    })
+    let version = sz.version();
+    let canonical = std::fs::canonicalize(&sz.exe).unwrap_or(sz.exe);
+    #[cfg(target_os = "windows")]
+    let exe = PathBuf::from(quick::strip_verbatim_prefix(&canonical.to_string_lossy()));
+    #[cfg(not(target_os = "windows"))]
+    let exe = canonical;
+    Ok(SevenZipInfo { version, exe })
 }
 
 pub(crate) fn display_path(path: &std::path::Path) -> String {
@@ -396,7 +455,7 @@ pub(crate) fn build_password_pool(
             }
         }
         Err(error) => {
-            eprintln!("[upzip-gui] 读取密码库失败：{error}");
+            eprintln!("[anyzip-gui] 读取密码库失败：{error}");
             append_log_line(&format!("读取密码库失败：{error}"));
         }
     }
@@ -411,7 +470,7 @@ fn log_dir() -> PathBuf {
         Ok(dir) => dir.join(LOG_DIR_NAME),
         // A broken config dir must not disable logging entirely: fall back to
         // the same temporary location the processed store uses.
-        Err(_) => std::env::temp_dir().join("upzip-logs"),
+        Err(_) => std::env::temp_dir().join("anyzip-logs"),
     }
 }
 
@@ -456,7 +515,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, month as u32, day as u32)
 }
 
-/// Rotate upzip.log -> upzip.log.1 when it exceeds the limit.
+/// Rotate anyzip.log -> anyzip.log.1 when it exceeds the limit.
 fn rotate_log_if_needed(path: &std::path::Path) -> std::io::Result<()> {
     let size = match std::fs::metadata(path) {
         Ok(metadata) => metadata.len(),
@@ -488,7 +547,7 @@ fn try_append_log_line(line: &str) -> std::io::Result<()> {
 /// Best-effort log write used outside command handlers: never fails the caller.
 pub(crate) fn append_log_line(line: &str) {
     if let Err(error) = try_append_log_line(line) {
-        eprintln!("[upzip-gui] 写日志失败：{error}");
+        eprintln!("[anyzip-gui] 写日志失败：{error}");
     }
 }
 
@@ -579,15 +638,21 @@ pub(crate) fn describe_task_event(event: &TaskEvent) -> String {
 
 /// Where the resolved 7-Zip binary probably came from (log only).
 fn seven_zip_source(info: &SevenZipInfo) -> String {
-    for variable in ["UPZIP_7Z", "UNPARANOIA_7Z"] {
+    for variable in ["ANYZIP_7Z", "UPZIP_7Z", "UNPARANOIA_7Z"] {
         if let Some(value) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
-            if PathBuf::from(value) == info.exe {
+            let candidate = PathBuf::from(&value);
+            let canonical = std::fs::canonicalize(&candidate).ok();
+            if candidate == info.exe || canonical.as_deref() == Some(info.exe.as_path()) {
                 return format!("环境变量 {variable}");
             }
         }
     }
-    let lowered = info.exe.to_string_lossy().to_ascii_lowercase();
-    if lowered.contains("embedded-7z") {
+    let normalized = info.exe.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+    if normalized.contains(".app/contents/resources/binaries/")
+        || normalized.contains("contents/resources/binaries/mac/7zz")
+    {
+        "随包内置（.app）".to_string()
+    } else if normalized.contains("embedded-7z") {
         "内嵌（%LOCALAPPDATA%）".to_string()
     } else {
         "自动搜索/外部".to_string()
@@ -768,7 +833,7 @@ fn start_batch(
         let mut settings = lock(&state.settings);
         *settings = req.settings.clone();
         if let Err(error) = settings.save() {
-            eprintln!("[upzip-gui] 启动前保存设置失败：{error}");
+            eprintln!("[anyzip-gui] 启动前保存设置失败：{error}");
             append_log_line(&format!("启动前保存设置失败：{error}"));
         }
     }
@@ -820,14 +885,14 @@ fn start_batch(
 
     let gate = state.gate.clone();
     eprintln!(
-        "[upzip-gui] 开始批量任务：{total} 个文件（进程启动后 {} ms）",
+        "[anyzip-gui] 开始批量任务：{total} 个文件（进程启动后 {} ms）",
         state.started_at.elapsed().as_millis()
     );
 
     let handle = app.clone();
     let recover = app.clone();
     std::thread::Builder::new()
-        .name("upzip-batch".into())
+        .name("anyzip-batch".into())
         .spawn(move || {
             // Outer safety net: even if the worker panics outside the run_batch
             // catch (e.g. while persisting state) the UI still receives done and
@@ -857,7 +922,7 @@ fn start_batch(
 }
 
 /// Batch worker body: run the engine, persist the processed store, reset the
-/// shared state and always emit `upzip://done`.
+/// shared state and always emit `anyzip://done`.
 fn run_batch_thread(
     handle: AppHandle,
     engine: Arc<Engine>,
@@ -923,7 +988,7 @@ fn run_batch_thread(
     ));
     let settings = lock(&state.settings).clone();
     if let Err(error) = settings.save() {
-        eprintln!("[upzip-gui] 批量结束后保存设置失败：{error}");
+        eprintln!("[anyzip-gui] 批量结束后保存设置失败：{error}");
         append_log_line(&format!("批量结束后保存设置失败：{error}"));
     }
     let _ = handle.emit(EVENT_DONE, &summary);
@@ -1005,7 +1070,7 @@ fn list_passwords() -> Vec<String> {
     match core_load_passwords() {
         Ok(passwords) => passwords,
         Err(error) => {
-            eprintln!("[upzip-gui] 读取密码库失败：{error}");
+            eprintln!("[anyzip-gui] 读取密码库失败：{error}");
             Vec::new()
         }
     }
@@ -1029,7 +1094,7 @@ fn clear_passwords() -> Result<(), String> {
 /// 7-Zip 许可证全文（LGPL 2.1 + unRAR 限制），设置页“查看许可证”入口使用。
 #[tauri::command]
 fn seven_zip_license() -> String {
-    upzip_embedded_7z::LICENSE_TEXT.to_string()
+    anyzip_embedded_7z::LICENSE_TEXT.to_string()
 }
 
 #[tauri::command]
@@ -1122,19 +1187,23 @@ fn diagnostics(state: State<'_, AppState>) -> Diagnostics {
 #[tauri::command]
 async fn pick_input_files(app: AppHandle) -> Vec<String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    app.dialog()
-        .file()
-        .set_title("选择要处理的文件")
+    let dialog = app.dialog().file().set_title("选择要处理的文件");
+    // On macOS, rfd merges all add_filter extensions into NSOpenPanel.setAllowedFileTypes
+    // and does not understand `"*"`, which grays out split volumes and masked containers.
+    #[cfg(not(target_os = "macos"))]
+    let dialog = dialog
         .add_filter(
-            "支持的格式（加密文件 / 压缩包 / 伪装容器）",
+            "支持的格式（加密 / 压缩 / 分卷 / 伪装）",
             &[
-                "enc", "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "iso", "cab",
-                "exe", "mp4",
+                "enc", "zip", "7z", "rar", "tar", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "zst",
+                "tzst", "iso", "cab", "001", "z01", "r00", "exe", "mp4", "mkv", "jpg", "jpeg",
+                "png",
             ],
         )
-        .pick_files(move |paths| {
-            let _ = tx.send(paths);
-        });
+        .add_filter("所有文件（含伪装容器与分卷）", &["*"]);
+    dialog.pick_files(move |paths| {
+        let _ = tx.send(paths);
+    });
     match rx.await {
         Ok(Some(paths)) => paths
             .into_iter()
@@ -1192,10 +1261,14 @@ pub(crate) fn reveal_path_impl(path: &str) -> Result<(), String> {
 
     #[cfg(target_os = "windows")]
     {
-        // explorer /select returns 1 even on success; only a spawn failure is fatal.
-        std::process::Command::new("explorer")
-            .arg(format!("/select,{}", target.display()))
-            .status()
+        let clean = quick::strip_verbatim_prefix(&target.to_string_lossy());
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if target.is_dir() {
+            cmd.arg(&clean);
+        } else {
+            cmd.arg(format!("/select,{clean}"));
+        }
+        cmd.spawn()
             .map_err(|error| format!("无法打开资源管理器：{error}"))?;
         Ok(())
     }
@@ -1221,7 +1294,7 @@ pub(crate) fn reveal_path_impl(path: &str) -> Result<(), String> {
     }
 }
 
-/// Remove leftover staging folders (`.upzip-tmp-*`) under the given roots.
+/// Remove leftover staging folders (`.anyzip-tmp-*` / `.upzip-tmp-*`) under the given roots.
 #[tauri::command]
 fn cleanup_staging(roots: Vec<String>) -> Result<usize, String> {
     // Empty list = "clean whatever the app may have left behind": the system
@@ -1244,7 +1317,7 @@ fn cleanup_staging(roots: Vec<String>) -> Result<usize, String> {
         for entry in entries {
             let entry = entry.map_err(|error| format!("无法读取目录 {raw}：{error}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !name.starts_with(TMP_PREFIX) {
+            if !name.starts_with(TMP_PREFIX) && !name.starts_with(LEGACY_TMP_PREFIX) {
                 continue;
             }
             let path = entry.path();
@@ -1307,7 +1380,7 @@ fn forget_processed(state: State<'_, AppState>) -> Result<usize, String> {
         .map(|value| count_processed_records(&value))
         .unwrap_or(0);
     std::fs::remove_file(&path).map_err(|error| format!("删除处理记录失败：{error}"))?;
-    eprintln!("[upzip-gui] 已清除处理记录 {count} 条");
+    eprintln!("[anyzip-gui] 已清除处理记录 {count} 条");
     Ok(count)
 }
 
@@ -1320,33 +1393,40 @@ pub fn run() {
         match res {
             Ok(()) => std::process::exit(0),
             Err(error) => {
-                eprintln!("[upzip-gui] 系统集成维护失败：{error}");
+                eprintln!("[anyzip-gui] 系统集成维护失败：{error}");
                 std::process::exit(1);
             }
         }
     }
 
+    let early_opens = Arc::new(EarlyOpenGate::new());
     let mut builder = tauri::Builder::default();
 
     #[cfg(desktop)]
     {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+        let early_for_single = Arc::clone(&early_opens);
+        builder = builder.plugin(tauri_plugin_single_instance::init(move |app, argv, cwd| {
             let args = argv.get(1..).unwrap_or(&[]);
             let cwd_path = (!cwd.trim().is_empty()).then(|| std::path::Path::new(&cwd));
             match parse_open_args(args, cwd_path, "单实例唤醒") {
-                Some(payload) => route_incoming_open(app, payload),
-                None => focus_main_window(app),
+                Some(payload) => enqueue_or_route_open(app, &early_for_single, payload),
+                None => {
+                    if app.try_state::<AppState>().is_some() {
+                        focus_main_window(app);
+                    }
+                }
             }
         }));
     }
 
+    let early_for_setup = Arc::clone(&early_opens);
     let builder = builder
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let sevenzip = match locate_sevenzip() {
                 Ok(info) => Some(info),
                 Err(error) => {
-                    eprintln!("[upzip-gui] {error}");
+                    eprintln!("[anyzip-gui] {error}");
                     None
                 }
             };
@@ -1356,30 +1436,15 @@ pub fn run() {
             // prevent the window from opening, so failures only go to stderr.
             match settings.save() {
                 Ok(()) => {}
-                Err(error) => eprintln!("[upzip-gui] 启动时保存设置失败：{error}"),
+                Err(error) => eprintln!("[anyzip-gui] 启动时保存设置失败：{error}"),
             }
             if let Err(error) = std::fs::create_dir_all(log_dir()) {
-                eprintln!("[upzip-gui] 无法创建日志目录：{error}");
+                eprintln!("[anyzip-gui] 无法创建日志目录：{error}");
             }
             // Cold-start "Open With" / Double-click / Explorer context-menu arguments.
             let startup_args: Vec<String> = std::env::args().skip(1).collect();
             let cwd_owned = std::env::current_dir().ok();
             let initial_open = parse_open_args(&startup_args, cwd_owned.as_deref(), "启动参数");
-            let route_quick = initial_open
-                .as_ref()
-                .map(|p| should_route_to_quick(p.mode, &settings, false))
-                .unwrap_or(false);
-            let (pending_open_requests, quick_pending, initial_count) = match initial_open {
-                Some(payload) => {
-                    let cnt = payload.paths.len();
-                    if route_quick {
-                        (Vec::new(), vec![prepare_quick_payload(payload)], cnt)
-                    } else {
-                        (vec![payload], Vec::new(), cnt)
-                    }
-                }
-                None => (Vec::new(), Vec::new(), 0),
-            };
 
             append_log_line(&format!(
                 "应用启动：版本 {}，os {}，arch {}，pid {}",
@@ -1407,9 +1472,7 @@ pub fn run() {
                 )),
                 None => append_log_line("7-Zip：启动时未找到（首次批量任务时会重试）"),
             }
-            append_log_line(&format!(
-                "启动文件参数：{initial_count} 个（quick={route_quick}）"
-            ));
+
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_decorations(false);
@@ -1417,19 +1480,50 @@ pub fn run() {
             let theme = settings.theme;
             app.manage(AppState::new(
                 sevenzip,
-                settings,
-                pending_open_requests,
-                quick_pending,
+                settings.clone(),
+                Vec::new(),
+                Vec::new(),
             ));
             apply_window_theme(app.handle(), &theme);
-            if route_quick {
-                if let Err(error) = quick::ensure_quick_window(app.handle()) {
-                    eprintln!("[upzip-gui] 创建快速解压窗口失败，回退主窗口：{error}");
-                    append_log_line(&format!("创建快速解压窗口失败，回退主窗口：{error}"));
-                    focus_main_window(app.handle());
-                }
-            } else {
+
+            if let Some(main_win) = app.get_webview_window("main") {
+                let app_for_close = app.handle().clone();
+                main_win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { .. } = event {
+                        if let Some(state) = app_for_close.try_state::<AppState>() {
+                            if state.running.load(Ordering::SeqCst) {
+                                lock(&state.cancel).cancel();
+                                state.paused.store(false, Ordering::SeqCst);
+                                state.gate.resume();
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Only mark the gate ready *after* AppState is managed so concurrent
+            // RunEvent::Opened / single-instance events can never observe an unmanaged state.
+            let early_payloads = early_for_setup.mark_ready_and_drain();
+            let mut startup_payloads = Vec::new();
+            if let Some(payload) = initial_open {
+                startup_payloads.push(payload);
+            }
+            startup_payloads.extend(early_payloads);
+
+            let initial_count: usize = startup_payloads.iter().map(|p| p.paths.len()).sum();
+            let any_quick = startup_payloads
+                .iter()
+                .any(|p| should_route_to_quick(p.mode, &settings, false));
+            append_log_line(&format!(
+                "启动文件参数：{initial_count} 个（quick={any_quick}）"
+            ));
+
+            if startup_payloads.is_empty() {
                 focus_main_window(app.handle());
+            } else {
+                for payload in startup_payloads {
+                    route_incoming_open(app.handle(), payload);
+                }
             }
             Ok(())
         })
@@ -1482,28 +1576,30 @@ pub fn run() {
     let app = match builder.build(tauri::generate_context!()) {
         Ok(app) => app,
         Err(error) => {
-            eprintln!("[upzip-gui] 应用构建失败：{error}");
+            eprintln!("[anyzip-gui] 应用构建失败：{error}");
             std::process::exit(1);
         }
     };
 
-    app.run(|app_handle, event| {
+    let early_for_run = Arc::clone(&early_opens);
+    app.run(move |app_handle, event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Opened { urls } = event {
-            let mut paths = Vec::new();
-            for url in urls {
-                if let Ok(path) = url.to_file_path() {
-                    if path.exists() {
-                        let text = display_path(&path);
-                        if !paths.contains(&text) {
-                            paths.push(text);
+        match event {
+            tauri::RunEvent::Opened { urls } => {
+                let mut paths = Vec::new();
+                for url in urls {
+                    if let Ok(path) = url.to_file_path() {
+                        if path.exists() {
+                            let text = display_path(&path);
+                            if !paths.contains(&text) {
+                                paths.push(text);
+                            }
                         }
                     }
                 }
-            }
-            if !paths.is_empty() {
-                route_incoming_open(
+                enqueue_or_route_open(
                     app_handle,
+                    &early_for_run,
                     OpenPathsPayload {
                         paths,
                         auto_start: false,
@@ -1513,10 +1609,19 @@ pub fn run() {
                     },
                 );
             }
+            tauri::RunEvent::Reopen {
+                has_visible_windows,
+                ..
+            } => {
+                if !has_visible_windows && app_handle.try_state::<AppState>().is_some() {
+                    focus_main_window(app_handle);
+                }
+            }
+            _ => {}
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (app_handle, event);
+            let _ = (app_handle, event, &early_for_run);
         }
     });
 }
@@ -1546,7 +1651,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "upzip-open-args-{}-{stamp}",
+            "anyzip-open-args-{}-{stamp}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1609,5 +1714,51 @@ mod tests {
 
         assert!(parse_open_args(&["-psn_0_1".into(), "nope.zip".into()], Some(&dir), "x").is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_open_gate_buffers_before_ready_and_passes_through_after() {
+        let gate = EarlyOpenGate::new();
+        let make = |name: &str| OpenPathsPayload {
+            paths: vec![format!("/tmp/{name}")],
+            auto_start: false,
+            layout: None,
+            source: "打开方式".to_string(),
+            mode: OpenMode::DoubleClick,
+        };
+
+        assert!(gate.push_or_take(make("a.zip")).is_none());
+        assert!(gate.push_or_take(make("b.zip")).is_none());
+
+        let drained = gate.mark_ready_and_drain();
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0].paths, vec!["/tmp/a.zip"]);
+        assert_eq!(drained[1].paths, vec!["/tmp/b.zip"]);
+
+        assert!(gate.mark_ready_and_drain().is_empty());
+
+        let immediate = gate.push_or_take(make("c.zip")).expect("should pass through after ready");
+        assert_eq!(immediate.paths, vec!["/tmp/c.zip"]);
+    }
+
+    #[test]
+    fn seven_zip_source_recognizes_macos_bundled_and_embedded_paths() {
+        let mac_bundle = SevenZipInfo {
+            exe: PathBuf::from("/Applications/Anyzip.app/Contents/Resources/binaries/mac/7zz"),
+            version: "25.01".into(),
+        };
+        assert_eq!(seven_zip_source(&mac_bundle), "随包内置（.app）");
+
+        let win_embedded = SevenZipInfo {
+            exe: PathBuf::from(r"C:\Users\u\AppData\Local\Anyzip\embedded-7z\25.01\7z.exe"),
+            version: "25.01".into(),
+        };
+        assert_eq!(seven_zip_source(&win_embedded), "内嵌（%LOCALAPPDATA%）");
+
+        let external = SevenZipInfo {
+            exe: PathBuf::from("/opt/homebrew/bin/7zz"),
+            version: "25.01".into(),
+        };
+        assert_eq!(seven_zip_source(&external), "自动搜索/外部");
     }
 }

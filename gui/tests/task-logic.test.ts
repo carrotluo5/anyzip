@@ -39,7 +39,7 @@ test("version falls back to the bundled package version", () => {
   assert.equal(displayVersion(null, "0.4.0"), "0.4.0");
 });
 
-test("GUI defaults match upzip-core", () => {
+test("GUI defaults match anyzip-core", () => {
   assert.equal(DEFAULT_SETTINGS.tryEmptyPassword, false);
 });
 

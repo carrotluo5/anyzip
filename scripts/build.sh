@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# unparanoia — macOS (及 Linux) 一键构建脚本
+# anyzip — macOS (及 Linux) 一键构建脚本
 #
 # 流程: 环境检查 -> cargo test --workspace -> pnpm install -> tauri build -> 打印产物
 # 用法: ./scripts/build.sh
@@ -71,7 +71,7 @@ pnpm --dir "${ROOT_DIR}/gui" tauri build
 
 # ---- 5. CLI release 二进制 ----------------------------------------------
 log "构建 CLI（release，产品交付件）"
-cargo build --release -p upzip-cli
+cargo build --release -p anyzip-cli
 
 # ---- 6. 产物清单 ---------------------------------------------------------
 BUNDLE_DIR="${ROOT_DIR}/target/release/bundle"
@@ -93,15 +93,15 @@ if [[ -d "${BUNDLE_DIR}/macos" ]]; then
     printf '  %8s  %s\n' "$(human_size "${artifact}")" "${artifact#${ROOT_DIR}/}"
   done
 fi
-if [[ -x "${BIN_DIR}/upzip" ]]; then
+if [[ -x "${BIN_DIR}/anyzip" ]]; then
   found=1
-  printf '  %8s  %s\n         sha256 %s\n' "$(human_size "${BIN_DIR}/upzip")" \
-    "target/release/upzip" "$(sha256_of "${BIN_DIR}/upzip")"
+  printf '  %8s  %s\n         sha256 %s\n' "$(human_size "${BIN_DIR}/anyzip")" \
+    "target/release/anyzip" "$(sha256_of "${BIN_DIR}/anyzip")"
 fi
-if [[ -x "${BIN_DIR}/upzip-cli" ]]; then
+if [[ -x "${BIN_DIR}/anyzip-cli" ]]; then
   found=1
-  printf '  %8s  %s\n         sha256 %s\n' "$(human_size "${BIN_DIR}/upzip-cli")" \
-    "target/release/upzip-cli" "$(sha256_of "${BIN_DIR}/upzip-cli")"
+  printf '  %8s  %s\n         sha256 %s\n' "$(human_size "${BIN_DIR}/anyzip-cli")" \
+    "target/release/anyzip-cli" "$(sha256_of "${BIN_DIR}/anyzip-cli")"
 fi
 [[ "${found}" -eq 1 ]] || warn "未找到 bundle 产物，请检查上面的构建日志"
 

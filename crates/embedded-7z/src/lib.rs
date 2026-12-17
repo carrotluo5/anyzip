@@ -3,12 +3,12 @@
 //! 背景：v0.3.0 的 Windows 便携包把 `7z.exe` / `7z.dll` 作为侧车文件放在 exe 旁边，
 //! 用户要求“只有一个 exe、不依赖任何外部文件”。本 crate 用 `include_bytes!`
 //! 把两个二进制打进调用方的可执行文件，首次运行（或缓存丢失时）解压到
-//! `%LOCALAPPDATA%\Upzip\embedded-7z\<版本>-<修订>`，之后复用缓存，
-//! 返回可执行文件路径给 [`upzip_unpack_core::SevenZip::locate`] 使用。
+//! `%LOCALAPPDATA%\Anyzip\embedded-7z\<版本>-<修订>`，之后复用缓存，
+//! 返回可执行文件路径给 [`anyzip_unpack_core::SevenZip::locate`] 使用。
 //!
 //! - 非 Windows 平台：函数直接返回 `Ok(None)`，不占用体积（macOS .app 仍从
 //!   `Contents/Resources/binaries/mac/7zz` 读取 7-Zip）。
-//! - 缓存目录可用环境变量 `UPZIP_7Z_CACHE_DIR` 覆盖（测试/受限环境）。
+//! - 缓存目录可用环境变量 `ANYZIP_7Z_CACHE_DIR` 覆盖（兼容旧名 `UPZIP_7Z_CACHE_DIR`）。
 //! - 写入采用“唯一临时文件 + rename”的原子方式，多进程同时启动不会互相踩踏。
 //!
 //! 7-Zip 以 GNU LGPL + unRAR 限制分发，许可证全文随本 crate 内嵌，
@@ -45,7 +45,7 @@ pub enum Embedded7zError {
 ///
 /// Windows 上返回 `Ok(Some(path))`；其他平台返回 `Ok(None)`（不内嵌）。
 /// 调用方把这个路径作为 `SevenZip::locate` 的显式路径，从而优先于外部
-/// 7-Zip 安装；用户仍可用 `UPZIP_7Z`（兼容旧名 `UNPARANOIA_7Z`）显式覆盖
+/// 7-Zip 安装；用户仍可用 `ANYZIP_7Z`（兼容旧名 `UPZIP_7Z` / `UNPARANOIA_7Z`）显式覆盖
 /// （locate 里环境变量先于内嵌路径时需注意顺序，见调用方实现）。
 pub fn ensure_7z() -> Result<Option<PathBuf>, Embedded7zError> {
     #[cfg(windows)]
@@ -60,21 +60,21 @@ pub fn ensure_7z() -> Result<Option<PathBuf>, Embedded7zError> {
 
 /// Cache folder for the embedded 7-Zip runtime.
 ///
-/// `UPZIP_7Z_CACHE_DIR` wins, the pre-0.4.0 `UNPARANOIA_7Z_CACHE_DIR` still works;
-/// both get a version/revision leaf so an upgrade never reuses stale binaries.
+/// `ANYZIP_7Z_CACHE_DIR` wins, older `UPZIP_7Z_CACHE_DIR` and `UNPARANOIA_7Z_CACHE_DIR`
+/// still work; both get a version/revision leaf so an upgrade never reuses stale binaries.
 #[cfg(any(windows, test))]
 fn cache_dir() -> Result<PathBuf, Embedded7zError> {
     let leaf = format!("{SEVEN_ZIP_VERSION}-r{CACHE_REV}");
-    if let Some(raw) = std::env::var_os("UPZIP_7Z_CACHE_DIR")
-        .or_else(|| std::env::var_os("UNPARANOIA_7Z_CACHE_DIR"))
+    if let Some(raw) = std::env::var_os("ANYZIP_7Z_CACHE_DIR")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("UPZIP_7Z_CACHE_DIR").filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var_os("UNPARANOIA_7Z_CACHE_DIR").filter(|v| !v.is_empty()))
     {
-        if !raw.is_empty() {
-            return Ok(PathBuf::from(raw).join(leaf));
-        }
+        return Ok(PathBuf::from(raw).join(leaf));
     }
     if let Some(raw) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
         return Ok(PathBuf::from(raw)
-            .join("Upzip")
+            .join("Anyzip")
             .join("embedded-7z")
             .join(leaf));
     }
@@ -82,7 +82,7 @@ fn cache_dir() -> Result<PathBuf, Embedded7zError> {
     if temp.as_os_str().is_empty() {
         return Err(Embedded7zError::NoCacheDir);
     }
-    Ok(temp.join("upzip-embedded-7z").join(leaf))
+    Ok(temp.join("anyzip-embedded-7z").join(leaf))
 }
 
 #[cfg(windows)]
@@ -181,17 +181,25 @@ mod tests {
         static ENV_LOCK: Mutex<()> = Mutex::new(());
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let leaf = format!("{SEVEN_ZIP_VERSION}-r{CACHE_REV}");
-        let previous_new = std::env::var_os("UPZIP_7Z_CACHE_DIR");
+        let previous_anyzip = std::env::var_os("ANYZIP_7Z_CACHE_DIR");
+        let previous_upzip = std::env::var_os("UPZIP_7Z_CACHE_DIR");
         let previous_legacy = std::env::var_os("UNPARANOIA_7Z_CACHE_DIR");
+        std::env::remove_var("ANYZIP_7Z_CACHE_DIR");
         std::env::remove_var("UPZIP_7Z_CACHE_DIR");
         std::env::set_var("UNPARANOIA_7Z_CACHE_DIR", "/legacy/cache");
         assert_eq!(
             cache_dir().unwrap(),
             PathBuf::from("/legacy/cache").join(&leaf)
         );
-        std::env::set_var("UPZIP_7Z_CACHE_DIR", "/new/cache");
+        std::env::set_var("UPZIP_7Z_CACHE_DIR", "/upzip/cache");
+        assert_eq!(cache_dir().unwrap(), PathBuf::from("/upzip/cache").join(&leaf));
+        std::env::set_var("ANYZIP_7Z_CACHE_DIR", "/new/cache");
         assert_eq!(cache_dir().unwrap(), PathBuf::from("/new/cache").join(&leaf));
-        match previous_new {
+        match previous_anyzip {
+            Some(value) => std::env::set_var("ANYZIP_7Z_CACHE_DIR", value),
+            None => std::env::remove_var("ANYZIP_7Z_CACHE_DIR"),
+        }
+        match previous_upzip {
             Some(value) => std::env::set_var("UPZIP_7Z_CACHE_DIR", value),
             None => std::env::remove_var("UPZIP_7Z_CACHE_DIR"),
         }

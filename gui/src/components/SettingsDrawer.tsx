@@ -155,7 +155,7 @@ export function SettingsDrawer({
     let unlistenFn: null | (() => void) = null;
     (async () => {
       try {
-        const unlisten = await listen<UpdateProgressEvent>("upzip://update-progress", (event) => {
+        const unlisten = await listen<UpdateProgressEvent>("anyzip://update-progress", (event) => {
           if (!disposed) setUpdateProgress(event.payload);
         });
         if (disposed) unlisten();
@@ -438,6 +438,9 @@ export function SettingsDrawer({
 
   const currentVer = info?.version ?? updateConfig?.currentVersion ?? __APP_VERSION__;
   const busyUpdating = updateStatus === "checking" || updateStatus === "downloading" || updateStatus === "applying";
+  const isMacUpdate = Boolean(
+    updateConfig?.platform.startsWith("darwin-") || diag?.os === "macos" || integ?.platform === "macos",
+  );
 
   return (
     <>
@@ -493,7 +496,7 @@ export function SettingsDrawer({
                     <div className="toggle-list">
                       <ToggleRow
                         label="资源管理器右键菜单"
-                        hint="添加「Upzip 解压」子菜单（Win11 在「显示更多选项」中）；支持单实例追加队列"
+                        hint="添加「Anyzip 解压」子菜单（Win11 在「显示更多选项」中）；支持单实例追加队列"
                         checked={integ.contextMenuEnabled}
                         onChange={(v) => {
                           if (!integBusy) void handleToggleContextMenu(v);
@@ -571,33 +574,6 @@ export function SettingsDrawer({
                         打开默认应用设置
                       </button>
                     </div>
-                    <div className="setting-divider" />
-                    <ToggleRow
-                      label="双击压缩包自动智能解压"
-                      hint="双击关联压缩包时弹出独立进度条小窗口立即解压；关闭后仅加入主窗口队列"
-                      checked={settings.doubleClickAutoExtract}
-                      onChange={(v) => commitImmediate({ doubleClickAutoExtract: v })}
-                    />
-                    {settings.doubleClickAutoExtract ? (
-                      <div className="toggle-list">
-                        <ToggleRow
-                          label="弹窗解压后打开文件夹"
-                          checked={settings.quickOpenFolder}
-                          onChange={(v) => commitImmediate({ quickOpenFolder: v })}
-                        />
-                        <ToggleRow
-                          label="弹窗解压后删除原压缩文件（移至废纸篓）"
-                          hint="仅在完全解压成功后移入废纸篓（含分卷全部卷）"
-                          checked={settings.quickDeleteArchive}
-                          onChange={(v) => commitImmediate({ quickDeleteArchive: v })}
-                        />
-                        <ToggleRow
-                          label="弹窗完成后自动关闭"
-                          checked={settings.quickCloseOnDone}
-                          onChange={(v) => commitImmediate({ quickCloseOnDone: v })}
-                        />
-                      </div>
-                    ) : null}
                   </>
                 ) : integ.platform === "macos" ? (
                   <>
@@ -605,7 +581,7 @@ export function SettingsDrawer({
                       <div>
                         <div className="setting-label">打开方式与文件关联</div>
                         <div className="toggle-hint">
-                          已随 Upzip.app 的 Info.plist 自动声明常见压缩包；在访达「显示简介 → 打开方式 → 全部更改」可设为默认
+                          已随 Anyzip.app 的 Info.plist 自动声明常见压缩包；在访达「显示简介 → 打开方式 → 全部更改」可设为默认
                         </div>
                       </div>
                       <span className="autosave-badge">随包注册</span>
@@ -613,7 +589,7 @@ export function SettingsDrawer({
                     <div className="setting-divider" />
                     <ToggleRow
                       label="访达右键「快速操作」"
-                      hint="在 ~/Library/Services/ 安装「用 Upzip 解压」，右键文件或文件夹即可直接解压"
+                      hint="在 ~/Library/Services/ 安装「用 Anyzip 解压」，右键文件或文件夹即可直接解压"
                       checked={integ.contextMenuEnabled}
                       onChange={(v) => {
                         if (!integBusy) void handleToggleContextMenu(v);
@@ -773,21 +749,25 @@ export function SettingsDrawer({
                         className="btn-primary sm"
                         onClick={() => void handleApplyUpdate()}
                       >
-                        立即重启并更新
+                        {isMacUpdate ? "在访达中打开更新包" : "立即重启并更新"}
                       </button>
-                      <button
-                        type="button"
-                        className="btn-soft sm"
-                        onClick={() => void onRevealPath(downloadedUpdate.path)}
-                      >
-                        打开文件位置
-                      </button>
+                      {!isMacUpdate ? (
+                        <button
+                          type="button"
+                          className="btn-soft sm"
+                          onClick={() => void onRevealPath(downloadedUpdate.path)}
+                        >
+                          打开文件位置
+                        </button>
+                      ) : null}
                       <span className="muted small">
                         {downloadedUpdate.verified ? "SHA-256 已校验" : "已就绪"}
                       </span>
                     </div>
                   ) : updateStatus === "applying" ? (
-                    <div className="update-banner ok">正在替换新版并重启应用…</div>
+                    <div className="update-banner ok">
+                      {isMacUpdate ? "正在打开更新包所在位置…" : "正在替换新版并重启应用…"}
+                    </div>
                   ) : updateStatus !== "downloading" ? (
                     <div className="update-actions">
                       {updateInfo.assetUrl && updateInfo.assetName ? (

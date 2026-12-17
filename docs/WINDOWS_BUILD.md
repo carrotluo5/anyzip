@@ -9,7 +9,7 @@ Windows 锁文件错误（5/32/225）自动重试、日志落盘与设置页诊�
 `-webkit-text-security: disc` 掩码，WebView2 下中文输入法可直接键入（不支持则回退
 `type=password`）。两条路线都
 **没有在真实 Windows 上运行验证过**——这是本项目当前最大的验证缺口，详见 §5「诚实边界」。
-0.4.0 将产品更名为 **Upzip**：exe、便携包、内嵌缓存目录与事件名同步更名，构建流程不变。
+0.4.0 曾更名为 Upzip，当前产品已正式更名为 **Anyzip**：exe、便携包、内嵌缓存目录与事件名同步更名，构建流程不变。
 
 ## 1. 路线 A：macOS 交叉编译便携版（本仓库实测可跑通编译）
 
@@ -34,20 +34,20 @@ export PATH="$HOME/.cargo/bin:$PATH"     # Homebrew 的 rust 默认不带 Window
    CLI 混在同一条 `-p` 命令里）：
 
    ```bash
-   cargo xwin build --release --target x86_64-pc-windows-msvc -p upzip --features custom-protocol
-   cargo xwin build --release --target x86_64-pc-windows-msvc -p upzip-cli
+   cargo xwin build --release --target x86_64-pc-windows-msvc -p anyzip --features custom-protocol
+   cargo xwin build --release --target x86_64-pc-windows-msvc -p anyzip-cli
    ```
 
-5. 组装单 exe 便携包 `target/windows-portable/Upzip-<ver>-win-x64-portable/`：
-   `Upzip.exe`（GUI，内嵌前端 + 7-Zip）、`upzip-cli.exe`（内嵌 7-Zip）、
+5. 组装单 exe 便携包 `target/windows-portable/Anyzip-<ver>-win-x64-portable/`：
+   `Anyzip.exe`（GUI，内嵌前端 + 7-Zip）、`anyzip-cli.exe`（内嵌 7-Zip）、
    `7z-LICENSE.txt`、`README.txt`、`SHA256SUMS`；**不再放** `7z.exe`/`7z.dll`；
 6. 用随附 7zz 打成 `...-portable.zip`，打印 zip 与两个 exe 的大小/SHA-256。
 
 便携包运行要求：Windows 10/11 **x64**；Windows 11 自带 WebView2 Runtime，
 Windows 10 需装 Evergreen Runtime；免安装、无需管理员权限、不写系统目录。
 两个 exe 都已内嵌 7-Zip 25.01：首次运行会把运行时解压到
-`%LOCALAPPDATA%\Upzip\embedded-7z\25.01-r1\`（可用 `UPZIP_7Z_CACHE_DIR`
-覆盖缓存根目录），之后复用。因此**可以只拷 exe 单独运行**，不依赖同目录 sidecar。
+`%LOCALAPPDATA%\Anyzip\embedded-7z\25.01-r1\`（可用 `ANYZIP_7Z_CACHE_DIR`
+覆盖缓存根目录，兼容 `UPZIP_7Z_CACHE_DIR` / `UNPARANOIA_7Z_CACHE_DIR`），之后复用。因此**可以只拷 exe 单独运行**，不依赖同目录 sidecar。
 
 首次 `cargo xwin build` 会下载约 1.1 GB 的 MSVC CRT/SDK 到
 `~/Library/Caches/cargo-xwin`；`LNK4099: PDB 'libcmt.pdb' was not found` 之类
@@ -69,15 +69,13 @@ pnpm 11、WebView2 Runtime。
 
 | 产物 | 路径 |
 |---|---|
-| NSIS 安装包 | `target\release\bundle\nsis\Upzip_<ver>_x64-setup.exe` |
-| GUI exe | `target\release\upzip.exe` |
-| CLI exe | `target\release\upzip-cli.exe` |
-| 便携 zip（`-Portable`） | `target\windows-portable\Upzip-<ver>-win-x64-portable.zip` |
+| NSIS 安装包 | `target\release\bundle\nsis\Anyzip_<ver>_x64-setup.exe` |
+| GUI exe | `target\release\anyzip.exe` |
+| CLI exe | `target\release\anyzip-cli.exe` |
+| 便携 zip（`-Portable`） | `target\windows-portable\Anyzip-<ver>-win-x64-portable.zip` |
 
 Windows 专用 Tauri 配置在 `gui/src-tauri/tauri.windows.conf.json`（NSIS 安装界面语言
-简体中文 + English）。注意：0.3.1 起 GUI/CLI 已内嵌 7-Zip，运行时不再解析 sidecar；
-该配置里仍列出的 `binaries/win/7z.exe`、`7z.dll`、许可证资源只是安装包的额外拷贝
-（冗余，后续可清理，不影响单 exe 运行）。
+简体中文 + English、自动配置右键菜单与格式关联钩子 `nsis/hooks.nsh`）。
 
 ## 3. 从代码到产物的路径（避免旧文档的坑）
 
@@ -99,8 +97,8 @@ Windows 专用 Tauri 配置在 `gui/src-tauri/tauri.windows.conf.json`（NSIS �
 | NSIS 打包失败（在 macOS 上） | 不支持交叉打 NSIS；用便携版 zip，或去真实 Windows 构建 |
 | exe 启动白屏 / 卡在 `localhost:1420` | 裸 `cargo build` 构建 GUI 时漏了 `--features custom-protocol`；构建脚本与 `tauri build` 已自动带 |
 | exe 启动报缺少 WebView2 | Win10 装 Evergreen Runtime；Win11 默认自带 |
-| GUI 没有反应/异常，需要日志 | 日志在 `%APPDATA%\upzip\logs\upzip.log`（>2 MiB 轮转为 `upzip.log.1`）；GUI 设置页「诊断信息」可复制诊断 JSON（版本、路径、7-Zip 来源、配置摘要）或「打开日志目录」 |
-| 7-Zip 报错看不懂 | v0.3.2 起错误信息包含 7z 路径、OS 错误/退出码、stderr 尾部（≤1000 字符），并提示可设 `UPZIP_7Z` 指向已安装 7-Zip；锁文件错误 5/32/225 会自动重试最多 3 次（间隔 150 ms）后再报错 |
+| GUI 没有反应/异常，需要日志 | 日志在 `%APPDATA%\anyzip\logs\anyzip.log`（>2 MiB 轮转为 `anyzip.log.1`）；GUI 设置页「诊断信息」可复制诊断 JSON（版本、路径、7-Zip 来源、配置摘要）或「打开日志目录」 |
+| 7-Zip 报错看不懂 | v0.3.2 起错误信息包含 7z 路径、OS 错误/退出码、stderr 尾部（≤1000 字符），并提示可设 `ANYZIP_7Z`（兼容 `UPZIP_7Z`）指向已安装 7-Zip；锁文件错误 5/32/225 会自动重试最多 3 次（间隔 150 ms）后再报错 |
 | 第二次拖同一文件没有重新解压 | v0.3.2 起「跳过已处理」**默认关闭**（旧配置一次性迁移）；只有开启后才会按 `processed.json` 跳过。如需重跑：GUI 设置页「清除处理记录」，或 CLI 加 `--skip-processed` 才启用跳过 |
 | GUI 解密时闪过黑色控制台窗口 | v0.3.1 及更早的已知问题；v0.3.2 起 7z 子进程使用 `CREATE_NO_WINDOW`，GUI 不再弹窗（真机待验证） |
 | 解压时主进度条随文件名/输出路径忽长忽短 | v0.3.1 及更早的单行布局中活动文本按内容伸缩；v0.3.3 起进度条独占一行（宽度只随窗口变化）、活动文本另起一行省略（纯前端修复，真机待验证） |
@@ -164,7 +162,7 @@ exit 0，仅有 LNK4099 之类 PDB 警告）**：
 
 - **未在真实 Windows 11 上启动过 GUI/CLI**（用户将真机验证），未验证 WebView2、
   中文路径/盘符、长路径、UAC、只读目录、首次解压缓存
-  `%LOCALAPPDATA%\Upzip\embedded-7z\25.01-r1\` 的写入权限；
+  `%LOCALAPPDATA%\Anyzip\embedded-7z\25.01-r1\` 的写入权限；
 - 未验证 7z.exe 子进程在 Windows 的密码传递（本项目通过 argv/环境变量传密码，
   同机其他进程理论上可读——Windows 上无有效隔离手段，属于已知风险）；
 - NSIS 安装包（`scripts/build-windows.ps1` 非 `-Portable` 路线）未构建、未验证；
@@ -176,8 +174,8 @@ exit 0，仅有 LNK4099 之类 PDB 警告）**：
   v0.3.2/v0.3.3 最终构建均如此，见 BUILD.md §7 与 VERIFICATION.md §7）。与 Windows 交叉编译无关。
 
 首次正式发布前，必须在一台真实 Windows 11 x64 上执行：
-`upzip-cli.exe doctor`、真实样本解密（含分卷 `.enc` 组）、GUI 拖放、
+`anyzip-cli.exe doctor`、真实样本解密（含分卷 `.enc` 组）、GUI 拖放、
 单 exe 首次运行（确认内嵌 7-Zip 缓存解压成功）、确认无控制台闪窗、
-GUI 设置页「诊断信息」与日志文件 `%APPDATA%\upzip\logs\upzip.log`，
+GUI 设置页「诊断信息」与日志文件 `%APPDATA%\anyzip\logs\anyzip.log`，
 并把结果补进 VERIFICATION.md。
 

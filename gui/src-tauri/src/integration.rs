@@ -89,7 +89,8 @@ fn current_exe_display() -> Result<String, String> {
 }
 
 /// Extract the executable path from a Windows `command` value like
-/// `"C:\Program Files\Upzip\Upzip.exe" --extract "%1"`.
+/// `"C:\Program Files\Anyzip\Anyzip.exe" --extract "%1"`.
+#[cfg(any(target_os = "windows", test))]
 pub fn extract_exe_from_command(cmd: &str) -> Option<String> {
     let trimmed = cmd.trim();
     if let Some(after_open) = trimmed.strip_prefix('"') {
@@ -118,13 +119,22 @@ mod win {
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
     use winreg::RegKey;
 
-    const PROGID: &str = "Upzip.Archive";
-    const PROGID_PATH: &str = r"Software\Classes\Upzip.Archive";
-    const APP_REG_PATH: &str = r"Software\Upzip";
-    const CAPS_PATH: &str = r"Software\Upzip\Capabilities";
-    const BACKUP_PATH: &str = r"Software\Upzip\BackupExt";
+    const PROGID: &str = "Anyzip.Archive";
+    const PROGID_PATH: &str = r"Software\Classes\Anyzip.Archive";
+    const APP_REG_PATH: &str = r"Software\Anyzip";
+    const CAPS_PATH: &str = r"Software\Anyzip\Capabilities";
+    const BACKUP_PATH: &str = r"Software\Anyzip\BackupExt";
     const REGISTERED_APPS_PATH: &str = r"Software\RegisteredApplications";
     const CONTEXT_TARGETS: [&str; 2] = [
+        r"Software\Classes\*\shell\Anyzip",
+        r"Software\Classes\Directory\shell\Anyzip",
+    ];
+    const LEGACY_PROGID: &str = "Upzip.Archive";
+    const LEGACY_PROGID_PATH: &str = r"Software\Classes\Upzip.Archive";
+    const LEGACY_APP_REG_PATH: &str = r"Software\Upzip";
+    const LEGACY_CAPS_PATH: &str = r"Software\Upzip\Capabilities";
+    const LEGACY_BACKUP_PATH: &str = r"Software\Upzip\BackupExt";
+    const LEGACY_CONTEXT_TARGETS: [&str; 2] = [
         r"Software\Classes\*\shell\Upzip",
         r"Software\Classes\Directory\shell\Upzip",
     ];
@@ -209,7 +219,7 @@ mod win {
                 let (key, _) = root
                     .create_subkey(base)
                     .map_err(|e| reg_err("创建注册表项", base, e))?;
-                key.set_value("MUIVerb", &"Upzip 解压")
+                key.set_value("MUIVerb", &"Anyzip 解压")
                     .map_err(|e| reg_err("写入 MUIVerb", base, e))?;
                 key.set_value("Icon", &icon)
                     .map_err(|e| reg_err("写入 Icon", base, e))?;
@@ -237,6 +247,9 @@ mod win {
                         .map_err(|e| reg_err("写入命令", &cmd_path, e))?;
                 }
             }
+            for legacy in LEGACY_CONTEXT_TARGETS {
+                let _ = delete_subkey_if_exists(&root, legacy);
+            }
         } else {
             for base in CONTEXT_TARGETS {
                 delete_subkey_if_exists(&root, base)?;
@@ -253,8 +266,8 @@ mod win {
                 names.push(name.to_string());
             }
         }
-        if !names.iter().any(|n| n.eq_ignore_ascii_case("Upzip.exe")) {
-            names.push("Upzip.exe".to_string());
+        if !names.iter().any(|n| n.eq_ignore_ascii_case("Anyzip.exe")) {
+            names.push("Anyzip.exe".to_string());
         }
         names
     }
@@ -266,12 +279,12 @@ mod win {
             let icon = format!("\"{exe}\",0");
             let open_cmd = format!("\"{exe}\" --open \"%1\"");
 
-            // 1. ProgID: HKCU\Software\Classes\Upzip.Archive
+            // 1. ProgID: HKCU\Software\Classes\Anyzip.Archive
             let (progid, _) = root
                 .create_subkey(PROGID_PATH)
                 .map_err(|e| reg_err("创建 ProgID", PROGID_PATH, e))?;
             progid
-                .set_value("", &"Upzip 压缩归档")
+                .set_value("", &"Anyzip 压缩归档")
                 .map_err(|e| reg_err("写入 ProgID 描述", PROGID_PATH, e))?;
             let (prog_icon, _) = progid
                 .create_subkey("DefaultIcon")
@@ -283,7 +296,7 @@ mod win {
                 .create_subkey(r"shell\open")
                 .map_err(|e| reg_err("创建打开动词", PROGID_PATH, e))?;
             prog_open
-                .set_value("", &"用 Upzip 打开")
+                .set_value("", &"用 Anyzip 打开")
                 .map_err(|e| reg_err("写入打开动词标签", PROGID_PATH, e))?;
             prog_open
                 .set_value("Icon", &icon)
@@ -302,7 +315,7 @@ mod win {
                     .create_subkey(&app_path)
                     .map_err(|e| reg_err("创建应用注册", &app_path, e))?;
                 app_key
-                    .set_value("FriendlyAppName", &"Upzip")
+                    .set_value("FriendlyAppName", &"Anyzip")
                     .map_err(|e| reg_err("写入 FriendlyAppName", &app_path, e))?;
                 if let Ok((ico, _)) = app_key.create_subkey("DefaultIcon") {
                     let _ = ico.set_value("", &icon);
@@ -321,9 +334,9 @@ mod win {
             let (caps, _) = root
                 .create_subkey(CAPS_PATH)
                 .map_err(|e| reg_err("创建 Capabilities", CAPS_PATH, e))?;
-            caps.set_value("ApplicationName", &"Upzip")
+            caps.set_value("ApplicationName", &"Anyzip")
                 .map_err(|e| reg_err("写入 ApplicationName", CAPS_PATH, e))?;
-            caps.set_value("ApplicationDescription", &"Upzip 智能批量解压工具")
+            caps.set_value("ApplicationDescription", &"Anyzip 智能批量解压工具")
                 .map_err(|e| reg_err("写入 ApplicationDescription", CAPS_PATH, e))?;
             let (caps_assoc, _) = caps
                 .create_subkey("FileAssociations")
@@ -337,10 +350,11 @@ mod win {
                 .create_subkey(REGISTERED_APPS_PATH)
                 .map_err(|e| reg_err("打开 RegisteredApplications", REGISTERED_APPS_PATH, e))?;
             reg_apps
-                .set_value("Upzip", &CAPS_PATH)
+                .set_value("Anyzip", &CAPS_PATH)
                 .map_err(|e| reg_err("注册默认应用", REGISTERED_APPS_PATH, e))?;
 
             // 4. Per-extension OpenWithProgids + HKCU default ProgID (preserving prior backup)
+            let legacy_backup_root = root.open_subkey_with_flags(LEGACY_BACKUP_PATH, KEY_READ).ok();
             let (backup_root, _) = root
                 .create_subkey(BACKUP_PATH)
                 .map_err(|e| reg_err("创建备份键", BACKUP_PATH, e))?;
@@ -350,7 +364,18 @@ mod win {
                     .create_subkey(&ext_path)
                     .map_err(|e| reg_err("创建扩展名键", &ext_path, e))?;
                 let existing: String = ext_key.get_value("").unwrap_or_default();
-                if !existing.is_empty() && existing != PROGID {
+                let backup_candidate: Option<String> = if existing == LEGACY_PROGID {
+                    legacy_backup_root
+                        .as_ref()
+                        .and_then(|b| b.open_subkey_with_flags(format!(".{ext}"), KEY_READ).ok())
+                        .and_then(|bk| bk.get_value::<String, _>("").ok())
+                        .filter(|s| !s.is_empty() && s != PROGID && s != LEGACY_PROGID)
+                } else if !existing.is_empty() && existing != PROGID {
+                    Some(existing)
+                } else {
+                    None
+                };
+                if let Some(backup_val) = backup_candidate {
                     let backup_sub = format!(".{ext}");
                     let already_backed = backup_root
                         .open_subkey_with_flags(&backup_sub, KEY_READ)
@@ -359,7 +384,7 @@ mod win {
                         .unwrap_or(false);
                     if !already_backed {
                         if let Ok((bk, _)) = backup_root.create_subkey(&backup_sub) {
-                            let _ = bk.set_value("", &existing);
+                            let _ = bk.set_value("", &backup_val);
                         }
                     }
                 }
@@ -371,7 +396,24 @@ mod win {
                     .map_err(|e| reg_err("写入 OpenWithProgids", &ext_path, e))?;
                 owp.set_value(PROGID, &"")
                     .map_err(|e| reg_err("写入 OpenWithProgids 值", &ext_path, e))?;
+                let _ = delete_value_if_exists(&owp, LEGACY_PROGID);
             }
+            drop(legacy_backup_root);
+            drop(backup_root);
+
+            let _ = delete_subkey_if_exists(&root, LEGACY_PROGID_PATH);
+            for legacy_app in [
+                r"Software\Classes\Applications\Upzip.exe",
+                r"Software\Classes\Applications\upzip.exe",
+            ] {
+                let _ = delete_subkey_if_exists(&root, legacy_app);
+            }
+            let _ = delete_subkey_if_exists(&root, LEGACY_CAPS_PATH);
+            let _ = delete_subkey_if_exists(&root, LEGACY_BACKUP_PATH);
+            if let Ok(reg_apps) = root.open_subkey_with_flags(REGISTERED_APPS_PATH, KEY_WRITE) {
+                let _ = delete_value_if_exists(&reg_apps, "Upzip");
+            }
+            let _ = delete_subkey_if_exists(&root, LEGACY_APP_REG_PATH);
         } else {
             let exe = current_exe_display().unwrap_or_default();
             let backup_root = root.open_subkey_with_flags(BACKUP_PATH, KEY_READ).ok();
@@ -388,7 +430,7 @@ mod win {
                             .as_ref()
                             .and_then(|b| b.open_subkey_with_flags(format!(".{ext}"), KEY_READ).ok())
                             .and_then(|bk| bk.get_value::<String, _>("").ok())
-                            .filter(|s| !s.is_empty() && s != PROGID);
+                            .filter(|s| !s.is_empty() && s != PROGID && s != LEGACY_PROGID);
                         match restored {
                             Some(prev) => {
                                 let _ = ext_key.set_value("", &prev);
@@ -409,7 +451,7 @@ mod win {
             delete_subkey_if_exists(&root, CAPS_PATH)?;
             delete_subkey_if_exists(&root, BACKUP_PATH)?;
             if let Ok(reg_apps) = root.open_subkey_with_flags(REGISTERED_APPS_PATH, KEY_WRITE) {
-                let _ = delete_value_if_exists(&reg_apps, "Upzip");
+                let _ = delete_value_if_exists(&reg_apps, "Anyzip");
             }
         }
         notify_shell();
@@ -462,13 +504,13 @@ mod win {
 
         let ctx_cmd: Option<String> = root
             .open_subkey_with_flags(
-                r"Software\Classes\*\shell\Upzip\shell\01_smart\command",
+                r"Software\Classes\*\shell\Anyzip\shell\01_smart\command",
                 KEY_READ,
             )
             .and_then(|k| k.get_value::<String, _>(""))
             .ok();
         let assoc_cmd: Option<String> = root
-            .open_subkey_with_flags(r"Software\Classes\Upzip.Archive\shell\open\command", KEY_READ)
+            .open_subkey_with_flags(r"Software\Classes\Anyzip.Archive\shell\open\command", KEY_READ)
             .and_then(|k| k.get_value::<String, _>(""))
             .ok();
 
@@ -525,14 +567,23 @@ mod mac {
     use std::fs;
     use std::path::Path;
 
-    const WORKFLOW_NAME: &str = "用 Upzip 解压.workflow";
+    const WORKFLOW_NAME: &str = "用 Anyzip 解压.workflow";
+    const LEGACY_WORKFLOW_NAME: &str = "用 Upzip 解压.workflow";
 
     fn workflow_dir() -> Result<PathBuf, String> {
         let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
         Ok(home.join("Library").join("Services").join(WORKFLOW_NAME))
     }
 
-    /// Resolve `.app` bundle path when running from `Upzip.app/Contents/MacOS/Upzip`,
+    fn legacy_workflow_dir() -> Option<PathBuf> {
+        dirs::home_dir().map(|home| {
+            home.join("Library")
+                .join("Services")
+                .join(LEGACY_WORKFLOW_NAME)
+        })
+    }
+
+    /// Resolve `.app` bundle path when running from `Anyzip.app/Contents/MacOS/anyzip`,
     /// or fall back to the executable path.
     fn resolve_launch_target(exe: &Path) -> PathBuf {
         if let Some(macos_dir) = exe.parent() {
@@ -569,7 +620,7 @@ mod mac {
 			<key>NSMenuItem</key>
 			<dict>
 				<key>default</key>
-				<string>用 Upzip 解压</string>
+				<string>用 Anyzip 解压</string>
 			</dict>
 			<key>NSMessage</key>
 			<string>runWorkflowAsService</string>
@@ -741,6 +792,11 @@ mod mac {
                 .map_err(|e| format!("写入快速操作 Info.plist 失败：{e}"))?;
             fs::write(contents.join("document.wflow"), build_workflow_document(&target))
                 .map_err(|e| format!("写入快速操作工作流失败：{e}"))?;
+            if let Some(old_dir) = legacy_workflow_dir() {
+                if old_dir.exists() {
+                    let _ = fs::remove_dir_all(&old_dir);
+                }
+            }
         } else if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| format!("移除快速操作失败：{e}"))?;
         }
@@ -940,12 +996,12 @@ mod tests {
     #[test]
     fn extract_exe_handles_quoted_and_unquoted_commands() {
         assert_eq!(
-            extract_exe_from_command(r#""C:\Program Files\Upzip\Upzip.exe" --extract "%1""#),
-            Some(r"C:\Program Files\Upzip\Upzip.exe".to_string())
+            extract_exe_from_command(r#""C:\Program Files\Anyzip\Anyzip.exe" --extract "%1""#),
+            Some(r"C:\Program Files\Anyzip\Anyzip.exe".to_string())
         );
         assert_eq!(
-            extract_exe_from_command(r"D:\Tools\Upzip.exe %1"),
-            Some(r"D:\Tools\Upzip.exe".to_string())
+            extract_exe_from_command(r"D:\Tools\Anyzip.exe %1"),
+            Some(r"D:\Tools\Anyzip.exe".to_string())
         );
         assert_eq!(extract_exe_from_command(""), None);
     }

@@ -7,7 +7,7 @@
 //!
 //! * off by default (`RunConfig::allow_execute_sfx`),
 //! * Windows only (a PE cannot be executed on macOS),
-//! * the child starts with its working directory set to a fresh `.unparanoia-tmp-*`
+//! * the child starts with its working directory set to a fresh `.anyzip-tmp-*`
 //!   folder, so whatever it drops lands there,
 //! * stdin is closed and stdout/stderr are discarded (no dialog can block
 //!   forever): a stall watchdog plus a hard timeout kill the process instead.
@@ -123,12 +123,19 @@ enum Waited {
 }
 
 async fn run_one(exe: &Path, variant: &Variant, dest: &Path, cancel: &CancelToken) -> Result<()> {
-    let mut child = Command::new(exe)
-        .args(&variant.args)
+    #[allow(unused_mut)]
+    let mut cmd = Command::new(exe);
+    cmd.args(&variant.args)
         .current_dir(dest)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
         .spawn()
         .map_err(|e| UpError::Other(format!("无法启动 {}：{e}", exe.display())))?;
 

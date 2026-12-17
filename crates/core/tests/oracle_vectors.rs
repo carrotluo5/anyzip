@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use upzip_core::{
+use anyzip_core::{
     derive_keys, derive_l0_password_hash, parse_argon2_params, parse_header,
 };
 

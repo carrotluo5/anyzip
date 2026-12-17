@@ -6,8 +6,8 @@
 #   - Java Oracle 的"真实样本全链路验证"依赖仓库外的官方 Java 源码树与真实样本，
 #     CI 无法运行；CI 只跑可离线回放的 verification/oracle/test-vectors.json
 #     （cargo test --workspace 已包含）。
-#   - Windows job 构建 NSIS 标准安装包（Upzip-<ver>-win-x64-setup.exe）与
-#     轻量更新包体（Upzip-<ver>-win-x64-update.zip）；安装包通过 nsis/hooks.nsh
+#   - Windows job 构建 NSIS 标准安装包（Anyzip-<ver>-win-x64-setup.exe）与
+#     轻量更新包体（Anyzip-<ver>-win-x64-update.zip）；安装包通过 nsis/hooks.nsh
 #     在安装时注册资源管理器右键菜单与格式关联（并可在应用内随时开关）。
 #     若需校验/验证，仍以在真实 Windows runner 运行结果为准。
 #   - 推送 v* tag 时，release job 会把两个平台在真实 runner 上构建出的产物
@@ -59,6 +59,9 @@ jobs:
       - name: Install frontend deps
         run: pnpm --dir gui install --frozen-lockfile
 
+      - name: Run frontend tests
+        run: pnpm --dir gui test:frontend
+
       - name: Sync bundled 7-Zip resources
         run: pnpm --dir gui sync:binaries
 
@@ -66,7 +69,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build CLI (release)
-        run: cargo build --release -p upzip-cli
+        run: cargo build --release -p anyzip-cli
 
       - name: Make e2e fixtures
         run: ./scripts/make-fixtures.sh
@@ -80,7 +83,7 @@ jobs:
       - name: Build Tauri app (app + dmg)
         run: pnpm --dir gui tauri build
 
-      # 发布用文件名统一成 Upzip-<version>-macos-<arch>.<ext>：
+      # 发布用文件名统一成 Anyzip-<version>-macos-<arch>.<ext>：
       # tauri 产出的 dmg 里带的是 Cargo.toml 版本号，和 tag 版本可能不同，
       # 这里只改文件名，不动包内容。
       - name: Stage release assets
@@ -104,11 +107,11 @@ jobs:
           fi
           DMG="${dmg_files[0]}"
           mkdir -p release-assets
-          cp "$DMG" "release-assets/Upzip-${VERSION}-${ARCH}.dmg"
+          cp "$DMG" "release-assets/Anyzip-${VERSION}-${ARCH}.dmg"
           ditto -c -k --sequesterRsrc --keepParent \
-            "target/release/bundle/macos/Upzip.app" \
-            "release-assets/Upzip-${VERSION}-${ARCH}-update.zip"
-          cp target/release/upzip-cli release-assets/upzip-cli-macos
+            "target/release/bundle/macos/Anyzip.app" \
+            "release-assets/Anyzip-${VERSION}-${ARCH}-update.zip"
+          cp target/release/anyzip-cli release-assets/anyzip-cli-macos
           ls -l release-assets
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "arch=${ARCH}" >> "$GITHUB_OUTPUT"
@@ -116,7 +119,7 @@ jobs:
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: upzip-macos
+          name: anyzip-macos
           if-no-files-found: warn
           # 只上传 release-assets/ 这一层，artifact 里就是扁平的文件名，
           # release job 下载（merge-multiple）后路径不会多套一层目录。
@@ -154,6 +157,9 @@ jobs:
       - name: Install frontend deps
         run: pnpm --dir gui install --frozen-lockfile
 
+      - name: Run frontend tests
+        run: pnpm --dir gui test:frontend
+
       - name: Sync bundled 7-Zip resources
         run: pnpm --dir gui sync:binaries
 
@@ -172,16 +178,25 @@ jobs:
           "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: Build CLI (release)
-        run: cargo build --release -p upzip-cli
+        run: cargo build --release -p anyzip-cli
 
       - name: CLI smoke test
         shell: pwsh
         run: |
-          .\target\release\upzip-cli.exe --version
-          .\target\release\upzip-cli.exe doctor
+          .\target\release\anyzip-cli.exe --version
+          .\target\release\anyzip-cli.exe doctor
 
       - name: Build Windows NSIS installer (tauri build --bundles nsis)
         run: pnpm --dir gui tauri build --bundles nsis
+
+      - name: GUI integration CLI smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p1 = Start-Process -FilePath ".\target\release\anyzip.exe" -ArgumentList "--install-integration" -Wait -PassThru -NoNewWindow
+          if ($p1.ExitCode -ne 0) { throw "anyzip.exe --install-integration failed with $($p1.ExitCode)" }
+          $p2 = Start-Process -FilePath ".\target\release\anyzip.exe" -ArgumentList "--uninstall-integration" -Wait -PassThru -NoNewWindow
+          if ($p2.ExitCode -ne 0) { throw "anyzip.exe --uninstall-integration failed with $($p2.ExitCode)" }
 
       - name: Stage Windows installer & update package
         shell: pwsh
@@ -196,37 +211,37 @@ jobs:
 
           $stage = "target/windows-installer"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          $setupAsset = "Upzip-$ver-win-x64-setup.exe"
+          $setupAsset = "Anyzip-$ver-win-x64-setup.exe"
           Copy-Item -Force $setupSrc "$stage/$setupAsset"
 
           # 同步构建精简更新包体（用于应用内从 GitHub Releases 自动更新）
-          $upd = "$stage/Upzip-$ver-win-x64-update"
+          $upd = "$stage/Anyzip-$ver-win-x64-update"
           Remove-Item -Recurse -Force $upd -ErrorAction SilentlyContinue
           New-Item -ItemType Directory -Force -Path $upd | Out-Null
-          Copy-Item target/release/upzip.exe "$upd/Upzip.exe"
-          Copy-Item target/release/upzip-cli.exe "$upd/upzip-cli.exe"
+          Copy-Item target/release/anyzip.exe "$upd/Anyzip.exe"
+          Copy-Item target/release/anyzip-cli.exe "$upd/anyzip-cli.exe"
           $updManifest = [ordered]@{
             version  = $ver
             platform = "windows-x86_64"
             files    = [ordered]@{
-              "Upzip.exe"     = @{ sha256 = (Get-FileHash -Algorithm SHA256 -Path "$upd/Upzip.exe").Hash.ToLower(); size = (Get-Item "$upd/Upzip.exe").Length }
-              "upzip-cli.exe" = @{ sha256 = (Get-FileHash -Algorithm SHA256 -Path "$upd/upzip-cli.exe").Hash.ToLower(); size = (Get-Item "$upd/upzip-cli.exe").Length }
+              "Anyzip.exe"     = @{ sha256 = (Get-FileHash -Algorithm SHA256 -Path "$upd/Anyzip.exe").Hash.ToLower(); size = (Get-Item "$upd/Anyzip.exe").Length }
+              "anyzip-cli.exe" = @{ sha256 = (Get-FileHash -Algorithm SHA256 -Path "$upd/anyzip-cli.exe").Hash.ToLower(); size = (Get-Item "$upd/anyzip-cli.exe").Length }
             }
           } | ConvertTo-Json -Depth 4
           $updManifest | Set-Content -Encoding UTF8 "$upd/update-manifest.json"
-          Compress-Archive -Path "$upd/*" -DestinationPath "$stage/Upzip-$ver-win-x64-update.zip" -Force
+          Compress-Archive -Path "$upd/*" -DestinationPath "$stage/Anyzip-$ver-win-x64-update.zip" -Force
 
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Copy-Item "$stage/$setupAsset" "release-assets/$setupAsset"
-          Copy-Item "$stage/Upzip-$ver-win-x64-update.zip" "release-assets/"
-          Copy-Item target/release/upzip.exe "release-assets/upzip.exe"
-          Copy-Item target/release/upzip-cli.exe "release-assets/upzip-cli.exe"
+          Copy-Item "$stage/Anyzip-$ver-win-x64-update.zip" "release-assets/"
+          Copy-Item target/release/anyzip.exe "release-assets/anyzip.exe"
+          Copy-Item target/release/anyzip-cli.exe "release-assets/anyzip-cli.exe"
           Get-ChildItem release-assets | Select-Object Name, Length
 
       - name: Upload Windows installer artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: upzip-windows
+          name: anyzip-windows
           if-no-files-found: warn
           # 同 macOS：只传 release-assets/ 这一层，保持文件名扁平。
           path: release-assets/*
@@ -266,12 +281,12 @@ jobs:
         run: |
           set -euo pipefail
           cd release-assets
-          ls -l Upzip-*
+          ls -l Anyzip-*
           sha256sum \
-            Upzip-*-macos-*.dmg \
-            Upzip-*-macos-*-update.zip \
-            Upzip-*-win-x64-setup.exe \
-            Upzip-*-win-x64-update.zip > SHA256SUMS.txt
+            Anyzip-*-macos-*.dmg \
+            Anyzip-*-macos-*-update.zip \
+            Anyzip-*-win-x64-setup.exe \
+            Anyzip-*-win-x64-update.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           python3 - <<'PY'
@@ -295,8 +310,8 @@ jobs:
 
           platforms = {}
 
-          win_upd = first_match("Upzip-*-win-x64-update.zip")
-          win_full = first_match("Upzip-*-win-x64-setup.exe")
+          win_upd = first_match("Anyzip-*-win-x64-update.zip")
+          win_full = first_match("Anyzip-*-win-x64-setup.exe")
           if win_upd or win_full:
               entry = {}
               if win_upd:
@@ -308,8 +323,8 @@ jobs:
               platforms["windows-x86_64"] = entry
 
           for mac_arch, plat_key in [("macos-arm64", "darwin-aarch64"), ("macos-x64", "darwin-x86_64")]:
-              mac_upd = first_match(f"Upzip-*-{mac_arch}-update.zip")
-              mac_full = first_match(f"Upzip-*-{mac_arch}.dmg")
+              mac_upd = first_match(f"Anyzip-*-{mac_arch}-update.zip")
+              mac_full = first_match(f"Anyzip-*-{mac_arch}.dmg")
               if mac_upd or mac_full:
                   entry = {}
                   if mac_upd:
@@ -325,7 +340,7 @@ jobs:
               "tag": tag,
               "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "notes": f"Upzip {version}",
+              "notes": f"Anyzip {version}",
               "platforms": platforms,
           }
           with open("latest.json", "w", encoding="utf-8") as f:
@@ -340,21 +355,21 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.tag.outputs.version }}"
           {
-            echo "Upzip ${VERSION} — 拖入即解的桌面批量解压工具（支持 zip / 7z / rar、分卷、伪装容器、自解压与 Paranoia v4 \`.enc\` 加密文件）。"
+            echo "Anyzip ${VERSION} — 拖入即解的桌面批量解压工具（支持 zip / 7z / rar、分卷、伪装容器、自解压与 Paranoia v4 \`.enc\` 加密文件）。"
             echo
             echo '## 下载与安装'
             echo
             echo '| 平台 | 文件 | 说明 |'
             echo '| --- | --- | --- |'
-            echo "| macOS 12+ (Apple Silicon) | \`Upzip-${VERSION}-macos-*.dmg\` | 桌面安装镜像（拖入「应用程序」即可） |"
-            echo "| macOS 更新包体 | \`Upzip-${VERSION}-macos-*-update.zip\` | 供应用内检查更新下载的更新包体 |"
-            echo "| Windows 10/11 (x64) | \`Upzip-${VERSION}-win-x64-setup.exe\` | 标准安装包（安装时自动添加右键菜单与格式关联，支持应用内随时开关） |"
-            echo "| Windows 更新包体 | \`Upzip-${VERSION}-win-x64-update.zip\` | 供应用内自动拉取更新的更新包体（配合 \`latest.json\`） |"
+            echo "| macOS 12+ (Apple Silicon) | \`Anyzip-${VERSION}-macos-*.dmg\` | 桌面安装镜像（拖入「应用程序」即可） |"
+            echo "| macOS 更新包体 | \`Anyzip-${VERSION}-macos-*-update.zip\` | 供应用内检查更新下载的更新包体 |"
+            echo "| Windows 10/11 (x64) | \`Anyzip-${VERSION}-win-x64-setup.exe\` | 标准安装包（安装时自动添加右键菜单与格式关联，支持应用内随时开关） |"
+            echo "| Windows 更新包体 | \`Anyzip-${VERSION}-win-x64-update.zip\` | 供应用内自动拉取更新的更新包体（配合 \`latest.json\`） |"
             echo
             echo '## 首次打开提示'
             echo
             echo '- **macOS**：当前包未做开发者签名与公证，首次打开若被拦截，请**右键应用 →「打开」**（或在系统设置「隐私与安全性」点击「仍要打开」）。支持在「设置 → 系统集成」启用访达快速操作；macOS 发行包仅包含图形界面。'
-            echo "- **Windows**：运行 \`Upzip-${VERSION}-win-x64-setup.exe\` 安装后即可使用，自动注册资源管理器右键菜单与常见压缩格式关联（可在应用「设置 → 系统集成」中随时调整），且已内嵌 7-Zip 25.01；未做代码签名，若弹出 SmartScreen 请选择「更多信息 → 仍要运行」（Windows 10 需安装 WebView2 Runtime）。"
+            echo "- **Windows**：运行 \`Anyzip-${VERSION}-win-x64-setup.exe\` 安装后即可使用，自动注册资源管理器右键菜单与常见压缩格式关联（可在应用「设置 → 系统集成」中随时调整），且已内嵌 7-Zip 25.01；未做代码签名，若弹出 SmartScreen 请选择「更多信息 → 仍要运行」（Windows 10 需安装 WebView2 Runtime）。"
             echo
             echo '## SHA-256 校验和'
             echo
@@ -382,25 +397,25 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "release $GITHUB_REF_NAME 已存在，改为覆盖上传"
             gh release upload "$GITHUB_REF_NAME" \
-              release-assets/Upzip-*-macos-*.dmg \
-              release-assets/Upzip-*-macos-*-update.zip \
-              release-assets/Upzip-*-win-x64-setup.exe \
-              release-assets/Upzip-*-win-x64-update.zip \
+              release-assets/Anyzip-*-macos-*.dmg \
+              release-assets/Anyzip-*-macos-*-update.zip \
+              release-assets/Anyzip-*-win-x64-setup.exe \
+              release-assets/Anyzip-*-win-x64-update.zip \
               release-assets/latest.json \
               release-assets/SHA256SUMS.txt \
               --clobber
             gh release edit "$GITHUB_REF_NAME" \
-              --title "Upzip ${VERSION}" \
+              --title "Anyzip ${VERSION}" \
               --notes-file release-notes.md
           else
             gh release create "$GITHUB_REF_NAME" \
-              release-assets/Upzip-*-macos-*.dmg \
-              release-assets/Upzip-*-macos-*-update.zip \
-              release-assets/Upzip-*-win-x64-setup.exe \
-              release-assets/Upzip-*-win-x64-update.zip \
+              release-assets/Anyzip-*-macos-*.dmg \
+              release-assets/Anyzip-*-macos-*-update.zip \
+              release-assets/Anyzip-*-win-x64-setup.exe \
+              release-assets/Anyzip-*-win-x64-update.zip \
               release-assets/latest.json \
               release-assets/SHA256SUMS.txt \
-              --title "Upzip ${VERSION}" \
+              --title "Anyzip ${VERSION}" \
               --notes-file release-notes.md \
               --verify-tag \
               $PRERELEASE

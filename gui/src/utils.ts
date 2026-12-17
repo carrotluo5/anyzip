@@ -149,7 +149,8 @@ export function clampNum(value: number, min: number, max: number, fallback: numb
   return Math.min(max, Math.max(min, value));
 }
 
-const THEME_CACHE_KEY = "upzip.theme";
+const THEME_CACHE_KEY = "anyzip.theme";
+const LEGACY_THEME_CACHE_KEY = "upzip.theme";
 
 function systemTheme(): "light" | "dark" {
   try {
@@ -161,7 +162,9 @@ function systemTheme(): "light" | "dark" {
 
 function cachedTheme(): "light" | "dark" | null {
   try {
-    const value = window.localStorage.getItem(THEME_CACHE_KEY);
+    const value =
+      window.localStorage.getItem(THEME_CACHE_KEY) ??
+      window.localStorage.getItem(LEGACY_THEME_CACHE_KEY);
     return value === "light" || value === "dark" ? value : null;
   } catch {
     return null;

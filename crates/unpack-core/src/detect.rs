@@ -477,7 +477,7 @@ pub fn carve_to_temp_with_cancel(
     key: &str,
     cancel: &CancelToken,
 ) -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join("upzip-carve");
+    let dir = std::env::temp_dir().join("anyzip-carve");
     fs::create_dir_all(&dir).map_err(|e| UpError::Io {
         path: dir.clone(),
         source: e,
@@ -1180,7 +1180,7 @@ mod tests {
     #[tokio::test]
     async fn detect_reuses_known_fingerprint() {
         let dir = std::env::temp_dir().join(format!(
-            "upzip-detect-fp-{}",
+            "anyzip-detect-fp-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1220,7 +1220,7 @@ mod tests {
     #[test]
     fn carve_cancel_removes_partial_output() {
         let dir = std::env::temp_dir().join(format!(
-            "upzip-carve-cancel-{}",
+            "anyzip-carve-cancel-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1234,7 +1234,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, UpError::Cancelled), "error = {err:?}");
 
-        let cache = std::env::temp_dir().join("upzip-carve");
+        let cache = std::env::temp_dir().join("anyzip-carve");
         let out = cache.join(format!("{key}-{:x}.zip", 0));
         assert!(!out.exists(), "cancelled carve must not publish {out:?}");
         if let Ok(rd) = std::fs::read_dir(&cache) {

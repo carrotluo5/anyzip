@@ -73,11 +73,15 @@ interface StartOptions {
   rememberPasswordOverride?: boolean;
 }
 
-const AUTO_START_KEY = "upzip.autoStart";
+const AUTO_START_KEY = "anyzip.autoStart";
+const LEGACY_AUTO_START_KEY = "upzip.autoStart";
 
 function readAutoStart(): boolean {
   try {
-    return window.localStorage.getItem(AUTO_START_KEY) === "1";
+    const val =
+      window.localStorage.getItem(AUTO_START_KEY) ??
+      window.localStorage.getItem(LEGACY_AUTO_START_KEY);
+    return val === "1";
   } catch {
     return false;
   }
@@ -156,7 +160,7 @@ export default function App() {
     settingsRef.current = settings;
   }, [settings]);
 
-  // The backend already writes every TaskEvent into upzip.log, so lines that
+  // The backend already writes every TaskEvent into anyzip.log, so lines that
   // only mirror backend events pass `persist = false` instead of duplicating
   // them on disk.
   const pushLog = useCallback((line: string, persist = true) => {
@@ -254,7 +258,7 @@ export default function App() {
   const addPassword = useCallback(
     async (raw: string): Promise<boolean> => {
       // Passwords may legitimately start or end with spaces: reject only the
-      // empty string, matching upzip-core / upzip-cli.
+      // empty string, matching anyzip-core / anyzip-cli.
       if (isPasswordEmpty(raw)) {
         setToast("密码不能为空");
         return false;
@@ -911,7 +915,7 @@ export default function App() {
         /* ignore */
       }
       try {
-        const unlisten = await listen<OpenPathsPayload>("upzip://open-paths", (event) => {
+        const unlisten = await listen<OpenPathsPayload>("anyzip://open-paths", (event) => {
           if (!disposed) enqueueIncomingOpen(event.payload);
         });
         if (disposed) unlisten();
@@ -920,7 +924,7 @@ export default function App() {
         /* outside Tauri preview */
       }
       try {
-        const unlistenSettings = await listen<Settings>("upzip://settings-changed", (event) => {
+        const unlistenSettings = await listen<Settings>("anyzip://settings-changed", (event) => {
           if (disposed) return;
           const synced = normalizeSettings(event.payload);
           settingsRef.current = synced;
@@ -995,7 +999,7 @@ export default function App() {
     const unsubs: Array<() => void> = [];
 
     (async () => {
-      const unlistenEvent = await listen<TaskEvent>("upzip://event", (event) => {
+      const unlistenEvent = await listen<TaskEvent>("anyzip://event", (event) => {
         const ev = event.payload;
         // Backend events are already persisted by run_batch_thread; only show
         // them in the UI log.
@@ -1142,7 +1146,7 @@ export default function App() {
       }
       unsubs.push(unlistenEvent);
 
-      const unlistenDone = await listen<Summary>("upzip://done", (event) => {
+      const unlistenDone = await listen<Summary>("anyzip://done", (event) => {
         const done = event.payload;
         const batch = batchKeysRef.current;
         const settleKeys =
@@ -1379,9 +1383,9 @@ export default function App() {
                   onError={() => setIconOk(false)}
                 />
               ) : (
-                <span className="brand-fallback">U</span>
+                <span className="brand-fallback">A</span>
               )}
-              <span className="brand-title">Upzip</span>
+              <span className="brand-title">Anyzip</span>
               <span className="brand-version">v{displayVersion(info, __APP_VERSION__)}</span>
             </div>
           ) : (

@@ -11,8 +11,8 @@
 //!   list; on Windows the default is `-p<pw>` on the command line instead,
 //!   because 7z.exe may read the password through the console API and ignore a
 //!   redirected stdin (NOT yet verified on real Windows hardware). Either
-//!   behaviour can be forced with `UNPARANOIA_7Z_PW_MODE=stdin|argv` (legacy
-//!   `UPZIP_7Z_PW_MODE` is still accepted).
+//!   behaviour can be forced with `ANYZIP_7Z_PW_MODE=stdin|argv` (legacy
+//!   `UPZIP_7Z_PW_MODE` and `UNPARANOIA_7Z_PW_MODE` are still accepted).
 
 use std::collections::BTreeMap;
 #[cfg(windows)]
@@ -192,10 +192,11 @@ impl PasswordMode {
         }
     }
 
-    /// `UNPARANOIA_7Z_PW_MODE=stdin|argv` wins (legacy `UPZIP_7Z_PW_MODE` is
-    /// still accepted), otherwise the platform default.
+    /// `ANYZIP_7Z_PW_MODE=stdin|argv` wins (legacy `UPZIP_7Z_PW_MODE` and
+    /// `UNPARANOIA_7Z_PW_MODE` still accepted), otherwise the platform default.
     pub fn from_env_or_platform() -> Self {
-        let mode = std::env::var("UPZIP_7Z_PW_MODE")
+        let mode = std::env::var("ANYZIP_7Z_PW_MODE")
+            .or_else(|_| std::env::var("UPZIP_7Z_PW_MODE"))
             .or_else(|_| std::env::var("UNPARANOIA_7Z_PW_MODE"))
             .ok()
             .map(|s| s.trim().to_ascii_lowercase());
@@ -226,7 +227,7 @@ impl SevenZip {
 
     /// Resolve the 7-Zip binary. Search order:
     /// 1. explicit path;
-    /// 2. `UNPARANOIA_7Z` (legacy `UPZIP_7Z` still accepted);
+    /// 2. `ANYZIP_7Z` (legacy `UPZIP_7Z` and `UNPARANOIA_7Z` still accepted);
     /// 3. next to the running executable, then its `binaries/` folder and the
     ///    platform subdir (`binaries/mac`, `binaries/win`);
     /// 4. macOS `.app`: `../Resources/binaries/{mac,}`, Windows portable:
@@ -249,7 +250,7 @@ impl SevenZip {
             }
             searched.push(p);
         }
-        for var in ["UPZIP_7Z", "UNPARANOIA_7Z"] {
+        for var in ["ANYZIP_7Z", "UPZIP_7Z", "UNPARANOIA_7Z"] {
             if let Some(raw) = std::env::var_os(var).filter(|v| !v.is_empty()) {
                 let p = PathBuf::from(raw);
                 if p.is_file() {
@@ -296,8 +297,20 @@ impl SevenZip {
         if let Some(path) = std::env::var_os("PATH") {
             dirs.extend(std::env::split_paths(&path));
         }
+        #[cfg(not(windows))]
         for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
             dirs.push(PathBuf::from(d));
+        }
+        #[cfg(windows)]
+        {
+            for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+                if let Some(base) = std::env::var_os(var).filter(|v| !v.is_empty()) {
+                    dirs.push(PathBuf::from(base).join("7-Zip"));
+                }
+            }
+            for d in [r"C:\Program Files\7-Zip", r"C:\Program Files (x86)\7-Zip"] {
+                dirs.push(PathBuf::from(d));
+            }
         }
 
         for d in dirs {
@@ -479,7 +492,7 @@ impl SevenZip {
         let status = child.wait().await.map_err(|e| UpError::SevenZipFailed {
             code: -1,
             message: format!(
-                "无法等待 7-Zip 进程结束（{}）：{e}。可设置 UPZIP_7Z 指向已安装的 7-Zip（7zz / 7z.exe）。",
+                "无法等待 7-Zip 进程结束（{}）：{e}。可设置 ANYZIP_7Z 指向已安装的 7-Zip（7zz / 7z.exe）。",
                 self.exe.display()
             ),
         })?;
@@ -765,7 +778,7 @@ fn sevenzip_failure(exe: &Path, code: i32, text: &str) -> UpError {
         message.push_str("：");
         message.push_str(&detail);
     }
-    message.push_str("。可设置 UPZIP_7Z 指向已安装的 7-Zip（7zz / 7z.exe）。");
+    message.push_str("。可设置 ANYZIP_7Z 指向已安装的 7-Zip（7zz / 7z.exe）。");
     UpError::SevenZipFailed { code, message }
 }
 
@@ -773,7 +786,7 @@ fn spawn_failure(exe: &Path, err: &std::io::Error) -> UpError {
     UpError::SevenZipFailed {
         code: -1,
         message: format!(
-            "无法启动 7-Zip（{}）：{err}。可设置 UPZIP_7Z 指向已安装的 7-Zip（7zz / 7z.exe）。",
+            "无法启动 7-Zip（{}）：{err}。可设置 ANYZIP_7Z 指向已安装的 7-Zip（7zz / 7z.exe）。",
             exe.display()
         ),
     }
@@ -975,7 +988,7 @@ mod tests {
             "message: {msg}"
         );
         assert!(msg.contains("退出码 2"), "message: {msg}");
-        assert!(msg.contains("UPZIP_7Z"), "message: {msg}");
+        assert!(msg.contains("ANYZIP_7Z"), "message: {msg}");
 
         // A huge stderr tail is truncated from the front, keeping the end.
         let long = format!("PREFIX {} SUFFIX", "x".repeat(5000));
@@ -995,7 +1008,7 @@ mod tests {
             msg.contains("/opt/paranoia/binaries/mac/7zz"),
             "message: {msg}"
         );
-        assert!(msg.contains("UPZIP_7Z"), "message: {msg}");
+        assert!(msg.contains("ANYZIP_7Z"), "message: {msg}");
     }
 
     #[test]
@@ -1050,7 +1063,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-strip-junk-{}",
+            "anyzip-strip-junk-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let src = dir.join("src");

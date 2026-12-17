@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# unparanoia — CLI 端到端验证（e2e）
+# anyzip — CLI 端到端验证（e2e）
 #
 # 在仓库内生成的 fixture 上跑真实 CLI（调用随附 7-Zip），断言:
 #   退出码 / 输出布局 / 文件内容 sha256 / JSON Lines / 密码流程 /
@@ -18,9 +18,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT}"
 
 FIX="${ROOT}/testdata/fixtures"
-TMP="$(mktemp -d "${TMPDIR:-/tmp}/unparanoia-e2e.XXXXXX")"
-export UPZIP_CONFIG_DIR="${TMP}/config"
-mkdir -p "${UPZIP_CONFIG_DIR}"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/anyzip-e2e.XXXXXX")"
+export ANYZIP_CONFIG_DIR="${TMP}/config"
+mkdir -p "${ANYZIP_CONFIG_DIR}"
 # 隔离历史配置导入：首次加载时会把旧版 unparanoia 配置目录里的密码库导入进来，
 # 若本机存在旧配置，错误口令/密码库用例会被污染（CI 干净机器上无此问题，本地却会）。
 export PARANOIA_ENC_CONFIG_DIR="${TMP}/legacy-unparanoia"
@@ -64,8 +64,8 @@ for f in ${REQUIRED_FIXTURES}; do
   [[ -f "${FIX}/${f}" ]] || { echo "缺少 fixture ${f}" >&2; exit 2; }
 done
 
-cargo build -q -p upzip-cli --bin upzip-cli
-CLI="${ROOT}/target/debug/upzip-cli"
+cargo build -q -p anyzip-cli --bin anyzip-cli
+CLI="${ROOT}/target/debug/anyzip-cli"
 [[ -x "${CLI}" ]] || { echo "CLI 未构建: ${CLI}" >&2; exit 2; }
 
 run_cli() { # run_cli <args...>; captures OUT/ERR/RC
@@ -75,7 +75,7 @@ run_cli() { # run_cli <args...>; captures OUT/ERR/RC
   set -e
   ERR="$(cat "${TMP}/stderr.txt")"
 }
-RESET_CONFIG() { rm -rf "${UPZIP_CONFIG_DIR}"; mkdir -p "${UPZIP_CONFIG_DIR}"; }
+RESET_CONFIG() { rm -rf "${ANYZIP_CONFIG_DIR}"; mkdir -p "${ANYZIP_CONFIG_DIR}"; }
 
 echo
 echo "== 1. 基础命令"
@@ -126,7 +126,7 @@ OUTDIR="${TMP}/out-sample"
 run_cli run "${FIX}/sample.enc" -p 123 -o "${OUTDIR}" --no-skip-processed
 check "run sample.enc" 0 "${RC}"
 assert_sha "sample.enc -> hello.txt 内容" "${OUTDIR}/hello.txt" "${HELLO_SHA}"
-if find "${OUTDIR}" -name '.upzip-tmp-*' | grep -q .; then fail "sample.enc 残留 staging 目录"; else pass "无 staging 残留"; fi
+if find "${OUTDIR}" -name '.anyzip-tmp-*' | grep -q .; then fail "sample.enc 残留 staging 目录"; else pass "无 staging 残留"; fi
 
 echo
 echo "== 4. 嵌套级联（nested.enc -> nested.zip -> nested-inner.zip -> hello.txt）"
@@ -256,8 +256,8 @@ run_cli config --show
 check "config --show（密码库）" 0 "${RC}"
 printf '%s\n%s\n' "${OUT}" "${ERR}" > "${TMP}/cfg-show.txt"
 contains "config --show 显示密码库数量" "${TMP}/cfg-show.txt" "密码库：1 个"
-if [[ -f "${UPZIP_CONFIG_DIR}/config.json" ]]; then pass "密码库文件已创建"; else fail "密码库文件未创建"; fi
-if [[ "$(stat -f '%Lp' "${UPZIP_CONFIG_DIR}/config.json" 2>/dev/null)" == "600" ]]; then pass "config.json 权限 0600"; else fail "config.json 权限不是 0600"; fi
+if [[ -f "${ANYZIP_CONFIG_DIR}/config.json" ]]; then pass "密码库文件已创建"; else fail "密码库文件未创建"; fi
+if [[ "$(stat -f '%Lp' "${ANYZIP_CONFIG_DIR}/config.json" 2>/dev/null)" == "600" ]]; then pass "config.json 权限 0600"; else fail "config.json 权限不是 0600"; fi
 
 OUTDIR="${TMP}/out-lib"
 run_cli run "${FIX}/sample.enc" -o "${OUTDIR}" --no-skip-processed
@@ -277,10 +277,10 @@ contains "config --clear-passwords 提示已清空" "${TMP}/cfg-clear.txt" "已�
 
 STAGE_ROOT="${TMP}/stage"
 mkdir -p "${STAGE_ROOT}"
-touch "${STAGE_ROOT}/.upzip-tmp-abc123.zip" "${STAGE_ROOT}/.upzip-tmp-def456.zip" "${STAGE_ROOT}/keep.txt"
+touch "${STAGE_ROOT}/.anyzip-tmp-abc123.zip" "${STAGE_ROOT}/.upzip-tmp-def456.zip" "${STAGE_ROOT}/keep.txt"
 run_cli cleanup-staging --root "${STAGE_ROOT}"
 check "cleanup-staging" 0 "${RC}"
-if [[ -e "${STAGE_ROOT}/.upzip-tmp-abc123.zip" ]]; then fail "cleanup-staging 未删除残留"; else pass "cleanup-staging 删除残留"; fi
+if [[ -e "${STAGE_ROOT}/.anyzip-tmp-abc123.zip" || -e "${STAGE_ROOT}/.upzip-tmp-def456.zip" ]]; then fail "cleanup-staging 未删除残留"; else pass "cleanup-staging 删除残留"; fi
 if [[ -f "${STAGE_ROOT}/keep.txt" ]]; then pass "cleanup-staging 保留非残留文件"; else fail "cleanup-staging 误删 keep.txt"; fi
 
 echo
@@ -363,7 +363,7 @@ assert len(s) == 1 and s[0]["success"] == 1 and s[0]["skipped"] == 0, s
 assert len(o) == 1 and o[0]["status"] == "success", o
 PY
 then pass "默认第 2 次 run 仍 success=1（默认不按历史跳过）"; else fail "默认第 2 次 run 被跳过"; fi
-if [[ ! -e "${UPZIP_CONFIG_DIR}/processed.json" ]]; then
+if [[ ! -e "${ANYZIP_CONFIG_DIR}/processed.json" ]]; then
   pass "默认配置跑完不生成 processed.json"
 else
   fail "默认配置跑完却生成了 processed.json"
@@ -374,7 +374,7 @@ RESET_CONFIG
 OUTDIR="${TMP}/out-skip-optin"
 run_cli run "${FIX}/sample.enc" -p 123 -o "${OUTDIR}" --skip-processed --json
 check "--skip-processed 第 1 次 exit 0" 0 "${RC}"
-if [[ -f "${UPZIP_CONFIG_DIR}/processed.json" ]]; then
+if [[ -f "${ANYZIP_CONFIG_DIR}/processed.json" ]]; then
   pass "--skip-processed 第 1 次写入 processed.json"
 else
   fail "--skip-processed 第 1 次未写入 processed.json"
@@ -415,7 +415,7 @@ PY
 then pass "分卷 related_paths 含 ${SPLIT_VOL_COUNT} 个 .enc 卷路径"; else fail "分卷 related_paths 断言失败"; fi
 
 # ④ 清除 processed.json 后，默认 run 应重新成功处理。
-rm -f "${UPZIP_CONFIG_DIR}/processed.json"
+rm -f "${ANYZIP_CONFIG_DIR}/processed.json"
 OUTDIR="${TMP}/out-skip-cleared"
 run_cli run "${FIX}/sample.enc" -p 123 -o "${OUTDIR}" --json
 check "清除 processed.json 后默认 run exit 0" 0 "${RC}"

@@ -1,10 +1,10 @@
 <div align="center">
-  <img src="gui/public/icon.png" alt="Upzip" width="76" />
-  <h1>Upzip</h1>
-  <p><strong>拖入即解的现代极简桌面批量解压工具</strong></p>
+  <img src="gui/public/icon.png" alt="Anyzip" width="76" />
+  <h1>Anyzip</h1>
+  <p><strong>什么都能解的现代极简桌面批量解压工具</strong></p>
   <p>自动识别压缩格式、分卷、伪装容器与 Paranoia v4 <code>.enc</code> 加密文件，并按本地密码库把多层嵌套压缩包一次解到底。</p>
   <p>
-    <a href="#下载与安装v060">下载 v0.6.0</a> ·
+    <a href="#下载与安装">下载安装</a> ·
     <a href="#界面一览">界面一览</a> ·
     <a href="#核心特性">核心特性</a> ·
     <a href="#快速上手">快速上手</a> ·
@@ -15,17 +15,17 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/gui-0.5.0-dark.png" />
-    <img src="docs/screenshots/gui-0.5.0-light.png" alt="Upzip 极简单画布界面" width="840" />
+    <img src="docs/screenshots/gui-0.5.0-light.png" alt="Anyzip 极简单画布界面" width="840" />
   </picture>
 </p>
 
-支持 **macOS 12+（Apple Silicon）** 与 **Windows 10/11（x64）**。基于 Rust 解包内核 + Tauri v2 桌面端，同时提供图形界面与命令行（`upzip-cli`）。
+支持 **macOS 12+（Apple Silicon）** 与 **Windows 10/11（x64）**。基于 Rust 解包内核 + Tauri v2 桌面端，同时提供图形界面与命令行（`anyzip-cli`）。
 
 ## 界面一览
 
 | 批量队列 · 实时进度与行内输密码 | 深色主题 · 抽屉式设置与 GitHub 更新 |
 |---|---|
-| ![Upzip 批量队列界面](docs/screenshots/gui-0.5.0-queue.png) | ![Upzip 设置与在线更新抽屉](docs/screenshots/gui-0.5.0-settings.png) |
+| ![Anyzip 批量队列界面](docs/screenshots/gui-0.5.0-queue.png) | ![Anyzip 设置与在线更新抽屉](docs/screenshots/gui-0.5.0-settings.png) |
 
 ## 核心特性
 
@@ -37,10 +37,10 @@
 - **多层嵌套与智能试密码**：默认最多自动拆解 4 层嵌套，每层独立匹配密码（依次尝试 `-p` / 环境变量 / 本地密码库 / 注释提示）。
 - **文档容器保护**：默认不再继续拆开 `.docx`、`.xlsx`、`.jar`、`.apk` 等以 ZIP 封装的成品文件，避免把文档拆成 XML（需要时可开启展开选项或 `--force-documents`）。
 
-### 现代极简桌面体验（v0.6.0）
+### 现代极简桌面体验
 - **单画布拖放工作流**：打开即拖放，支持文件与文件夹混入；可在底部栏一键切换输出目录与「拖入自动开始」。
 - **双击智能解压与独立进度小窗**：可在「设置」开启「双击直接开始智能解压」；通过双击关联文件或右键菜单触发解压时，可弹出 Bandizip 风格的紧凑独立进度条小窗，窗内支持实时开关「解压后打开文件夹」「完成后移至回收站」和「成功后自动关闭」。
-- **系统集成与单实例队列**：Windows 标准安装包安装时自动注册资源管理器右键菜单（「Upzip 解压」子菜单）与 18 种常见格式关联（卸载时自动清理，设置内可随时开关）；macOS `.app` 内声明常见格式关联并支持一键安装「访达 → 快速操作」右键菜单；多次双击/右键会自动追加到现有实例队列。
+- **系统集成与单实例队列**：Windows 标准安装包安装时自动注册资源管理器右键菜单（「Anyzip 解压」子菜单）与 18 种常见格式关联（卸载时自动清理，设置内可随时开关）；macOS `.app` 内声明常见格式关联并支持一键安装「访达 → 快速操作」右键菜单；多次双击/右键会自动追加到现有实例队列。
 - **浅色 / 深色 / 跟随系统**：干净的浅色与深色配色系统，Windows 采用一体化单行无边框顶栏，macOS 保留原生交通灯。
 - **抽屉式辅助面板**：密码库、实时运行日志、即时保存设置均以右侧滑出抽屉呈现，不遮挡主画布与顶部控制区。
 - **行内即时输密码**：遇到密码库未命中的任务时，可在该条目下直接展开输入框重试并选择是否记住。
@@ -48,21 +48,21 @@
 
 > **边界与不做什么**：不提供加密或打包功能；不支持旧版 Paranoia v3 与 `PFTEREC1` 恢复容器；解压与试密全程完全离线，仅在设置中手动点击检查更新时访问 GitHub Releases。
 
-## 下载与安装（v0.6.0）
+## 下载与安装
 
-前往 [GitHub Releases](https://github.com/carrotluo5/upzip-desktop/releases/tag/v0.6.0) 下载对应平台产物：
+前往 [GitHub Releases](https://github.com/carrotluo5/upzip-desktop/releases) 下载对应平台产物（`v0.6.5` 起发布包命名为 `Anyzip-*`，更早历史版本为原名 `Upzip-*`）：
 
 | 平台 | 文件 | 说明 |
 |---|---|---|
-| macOS 12+（Apple Silicon） | [`Upzip-0.6.0-macos-arm64.dmg`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-macos-arm64.dmg) | 桌面安装镜像（拖入「应用程序」即可） |
-| macOS 更新包体 | [`Upzip-0.6.0-macos-arm64-update.zip`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-macos-arm64-update.zip) | 供应用内检查更新下载的更新包体 |
-| Windows 10/11（x64） | [`Upzip-0.6.0-win-x64-setup.exe`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-win-x64-setup.exe) | 标准安装包（安装时自动添加右键菜单与格式关联，可在设置中随时开关） |
-| Windows 更新包体 | [`Upzip-0.6.0-win-x64-update.zip`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-win-x64-update.zip) | 供应用内检查更新自动替换的更新包体 |
-| 更新清单与校验 | [`latest.json`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/latest.json) · [`SHA256SUMS.txt`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/SHA256SUMS.txt) | 版本更新清单与全部产物的 SHA-256 校验和 |
+| macOS 12+（Apple Silicon） | `Anyzip-<ver>-macos-arm64.dmg` | 桌面安装镜像（拖入「应用程序」即可） |
+| macOS 更新包体 | `Anyzip-<ver>-macos-arm64-update.zip` | 供应用内检查更新下载的更新包体 |
+| Windows 10/11（x64） | `Anyzip-<ver>-win-x64-setup.exe` | 标准安装包（安装时自动添加右键菜单与格式关联，可在设置中随时开关） |
+| Windows 更新包体 | `Anyzip-<ver>-win-x64-update.zip` | 供应用内检查更新自动替换的更新包体 |
+| 更新清单与校验 | `latest.json` · `SHA256SUMS.txt` | 版本更新清单与全部产物的 SHA-256 校验和 |
 
 **首次打开提示**：
 - **macOS**：当前包仅做本地 ad-hoc 签名、未公证，首次打开若提示无法验证，请**右键应用 → 选择「打开」**（或在系统设置「隐私与安全性」中点击「仍要打开」）。可在应用「设置 → 系统集成」中一键安装访达快速操作。
-- **Windows**：运行 [`Upzip-0.6.0-win-x64-setup.exe`](https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-win-x64-setup.exe) 完成当前用户安装，安装过程会自动写入资源管理器右键菜单与格式关联（后续可在「设置 → 系统集成」中随时调整）。未签 Authenticode，若弹出 SmartScreen 提示请选择「更多信息 → 仍要运行」；Windows 10 若缺少运行环境需安装 Microsoft WebView2 Runtime（Windows 11 通常自带）。首次启动会在 `%LOCALAPPDATA%\Upzip` 自动释放并缓存内嵌的 7-Zip 25.01。
+- **Windows**：运行 `Anyzip-<ver>-win-x64-setup.exe` 完成当前用户安装，安装过程会自动写入资源管理器右键菜单与格式关联（后续可在「设置 → 系统集成」中随时调整）。未签 Authenticode，若弹出 SmartScreen 提示请选择「更多信息 → 仍要运行」；Windows 10 若缺少运行环境需安装 Microsoft WebView2 Runtime（Windows 11 通常自带）。首次启动会在 `%LOCALAPPDATA%\Anyzip` 自动释放并缓存内嵌的 7-Zip 25.01。
 
 ## 快速上手
 
@@ -72,31 +72,31 @@
 2. 在底部栏填入本次临时密码或通过右上角**「密码库」**预设常用密码，点击开始（或在底部开启「拖入自动开始」）即会自动逐层试解。
 3. 运行中支持随时暂停、取消，对需密码条目可直接在行内输入密码重试；右上角**「日志」**与**「设置」**抽屉可实时查看日志、切换主题、检查 GitHub 更新或复制诊断 JSON。
 
-### 命令行（`upzip-cli`）
+### 命令行（`anyzip-cli`）
 
-Windows 更新包体内含 `upzip-cli.exe`；各平台也可按需从源码编译（`cargo build --release -p upzip-cli`）。
+Windows 更新包体内含 `anyzip-cli.exe`；各平台也可按需从源码编译（`cargo build --release -p anyzip-cli`）。
 
 ```bash
 # 环境自检 / 识别格式 / 查看 .enc 头信息
-upzip-cli doctor
-upzip-cli detect 文件.enc
-upzip-cli inspect 文件.enc
+anyzip-cli doctor
+anyzip-cli detect 文件.enc
+anyzip-cli inspect 文件.enc
 
 # 解压单个或批量处理（支持分卷自动归并）
-upzip-cli run 文件.enc -p 密码 -o 输出目录
-upzip-cli run 待解压目录 -p 密码1 -p 密码2 -j 4 --json
-upzip-cli run 3138.7z.001.enc 3138.7z.002.enc
+anyzip-cli run 文件.enc -p 密码 -o 输出目录
+anyzip-cli run 待解压目录 -p 密码1 -p 密码2 -j 4 --json
+anyzip-cli run 3138.7z.001.enc 3138.7z.002.enc
 
-# 管理密码库 / 清理异常中断残留的 .upzip-tmp-* 临时目录
-upzip-cli config --add-password 密码
-upzip-cli cleanup-staging --root ~/Downloads
+# 管理密码库 / 清理异常中断残留的 .anyzip-tmp-* 临时目录
+anyzip-cli config --add-password 密码
+anyzip-cli cleanup-staging --root ~/Downloads
 ```
 
 <details>
 <summary>常用参数、密码尝试顺序与退出码</summary>
 
 - **常用 `run` 参数**：`-p/--password`（可重复传入）、`-o/--output-dir`、`-j/--jobs`、`--conflict rename|skip|overwrite`、`--layout smart|folder|direct`、`--skip-processed`（跳过已处理指纹）、`--try-empty-password`、`--force-documents`、`--no-recursive`、`--no-nested`、`--json`。
-- **密码匹配顺序**：命令行 `-p` → 环境变量 `UPZIP_PASSWORD`（兼容 `UNPARANOIA_PASSWORD` / `PARANOIA_ENC_PASSWORD`）→ 本地密码库 → 压缩包注释猜测 → 空密码（需 `--try-empty-password` 或 GUI 开关）。
+- **密码匹配顺序**：命令行 `-p` → 环境变量 `ANYZIP_PASSWORD`（兼容 `UPZIP_PASSWORD` / `UNPARANOIA_PASSWORD` / `PARANOIA_ENC_PASSWORD`）→ 本地密码库 → 压缩包注释猜测 → 空密码（需 `--try-empty-password` 或 GUI 开关）。
 - **退出码**：`0` 全部成功/跳过；`1` 存在失败或缺少密码；`2` 参数/配置/环境错误；`130` Ctrl-C 中断。
 
 </details>
@@ -105,21 +105,21 @@ upzip-cli cleanup-staging --root ~/Downloads
 
 | 平台 | 默认配置目录 |
 |---|---|
-| macOS | `~/Library/Application Support/upzip/` |
-| Windows | `%APPDATA%\upzip\` |
+| macOS | `~/Library/Application Support/anyzip/` |
+| Windows | `%APPDATA%\anyzip\` |
 
-可通过环境变量 `UPZIP_CONFIG_DIR` 自定义位置。目录内主要包含：
+可通过环境变量 `ANYZIP_CONFIG_DIR` 自定义位置（兼容旧名 `UPZIP_CONFIG_DIR` / `UNPARANOIA_CONFIG_DIR`）。目录内主要包含：
 - `config.json`：本地密码库（**明文保存**，Unix 上权限 `0600`）
 - `settings.json`：界面与解压偏好设置
 - `processed.json`：已成功处理的文件指纹（仅在开启「跳过已处理」/ `--skip-processed` 时跳过）
-- `logs/upzip.log`：运行日志（超过 2 MiB 自动轮转为 `.1`）
+- `logs/anyzip.log`：运行日志（超过 2 MiB 自动轮转为 `.1`）
 
 **安全与局限提醒**：
 - **密码明文存储**：密码库仅为方便日常批量试密，并非加密保险箱，**请勿在公共/共享电脑上存放重要密码**。
 - **7-Zip 密码传递**：macOS/Linux 默认通过标准输入（`stdin`）向 7-Zip 子进程传密；Windows 默认通过命令行参数（`-p`）传递，同机其他进程理论上可能在进程列表中看到。
 - **7-Zip 子进程安全**：软件绝不会执行解出的文件，但处理未知/不可信压缩包时仍存在 7-Zip 解析风险，请谨慎对待来源不明的文件。
-- **验证边界**：macOS 与 Windows 的 CI 构建及工作区单测已验证；Windows NSIS 安装包构建、工作区单测与 CLI 自检（`upzip-cli.exe doctor`）已验证，桌面端更新流程在无新版线上测试环境前未做真机端到端覆盖升级演示。
-- **旧版迁移**：`v0.4.0` 由原名 **Unparanoia** 更名为 **Upzip**，首次启动会自动导入旧配置目录与密码库。
+- **验证边界**：macOS 与 Windows 的 CI 构建及工作区单测已验证；Windows NSIS 安装包构建、工作区单测与 CLI 自检（`anyzip-cli.exe doctor`）已验证，桌面端更新流程在无新版线上测试环境前未做真机端到端覆盖升级演示。
+- **旧版迁移**：由原名 **Upzip** / **Unparanoia** 更名为 **Anyzip**，首次启动会自动导入旧配置目录与密码库，无需手动迁移。
 
 ## 从源码构建
 
@@ -128,7 +128,7 @@ upzip-cli cleanup-staging --root ~/Downloads
 ```bash
 ./scripts/build.sh                    # macOS：运行测试 + 前端构建 + 打包 .app/.dmg + 构建 CLI
 ./scripts/build-windows-portable.sh   # 在 macOS 上交叉编译 Windows 便携版 zip
-cargo build --release -p upzip-cli    # 仅编译命令行工具
+cargo build --release -p anyzip-cli   # 仅编译命令行工具
 pnpm --dir gui tauri dev              # 启动前端 + Tauri 热重载开发模式
 ```
 
@@ -141,4 +141,4 @@ pnpm --dir gui tauri dev              # 启动前端 + Tauri 热重载开发模�
 
 ## 许可证
 
-项目代码采用 **MIT** 协议，详见 [LICENSE](LICENSE)。内嵌及随包分发的 **7-Zip 25.01** 遵循 **GNU LGPL 2.1+**（附带 unRAR 解压限制），详见 [NOTICE](NOTICE) 或运行 `upzip-cli --licenses`。
+项目代码采用 **MIT** 协议，详见 [LICENSE](LICENSE)。内嵌及随包分发的 **7-Zip 25.01** 遵循 **GNU LGPL 2.1+**（附带 unRAR 解压限制），详见 [NOTICE](NOTICE) 或运行 `anyzip-cli --licenses`。

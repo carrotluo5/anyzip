@@ -39,7 +39,7 @@ struct PasswordHit {
     tried: usize,
     /// Derived SSEFE keys cached during `find_ssefe_password` so decryption
     /// does not run Argon2id a second time.
-    ssefe_keys: Option<upzip_core::Keys>,
+    ssefe_keys: Option<anyzip_core::Keys>,
 }
 
 /// Build the ordered, de-duplicated password candidate pool for one archive
@@ -1816,7 +1816,7 @@ impl Engine {
         let wrapper_owned = wrapper.to_path_buf();
         let plain_owned = plain_path.to_path_buf();
         let res = tokio::task::spawn_blocking(move || {
-            upzip_core::extract_single_entry_to_path(&wrapper_owned, &plain_owned)
+            anyzip_core::extract_single_entry_to_path(&wrapper_owned, &plain_owned)
         })
         .await;
         match res {
@@ -2022,7 +2022,7 @@ mod tests {
     #[test]
     fn scrub_removes_symlinks_and_keeps_regular_files() {
         let dir = std::env::temp_dir().join(format!(
-            "upzip-scrub-{}",
+            "anyzip-scrub-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -2125,7 +2125,7 @@ mod tests {
     #[tokio::test]
     async fn non_first_volume_is_skipped_with_hint() {
         let dir = std::env::temp_dir().join(format!(
-            "upzip-split-skip-{}",
+            "anyzip-split-skip-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2179,7 +2179,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-split-e2e-{}",
+            "anyzip-split-e2e-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2255,7 +2255,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-split-missing-{}",
+            "anyzip-split-missing-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2321,7 +2321,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-nested-split-{}",
+            "anyzip-nested-split-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2403,7 +2403,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-ssefe-split-{}",
+            "anyzip-ssefe-split-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2439,7 +2439,7 @@ mod tests {
         for volume in &volumes {
             let name = volume.file_name().unwrap().to_string_lossy().to_string();
             let encrypted = dir.join(format!("{name}.enc"));
-            upzip_core::testkit::write_enc_file(volume, &encrypted, "outer-secret", 0x00)
+            anyzip_core::testkit::write_enc_file(volume, &encrypted, "outer-secret", 0x00)
                 .expect("build SSEFE volume");
         }
         for volume in &volumes {
@@ -2510,7 +2510,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-processed-gate-{}",
+            "anyzip-processed-gate-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2570,7 +2570,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-doc-container-{}",
+            "anyzip-doc-container-{}",
             uuid::Uuid::new_v4().simple()
         ));
         let src = dir.join("src");
@@ -2646,7 +2646,7 @@ mod tests {
             return;
         };
         let dir = std::env::temp_dir().join(format!(
-            "upzip-z01-e2e-{}",
+            "anyzip-z01-e2e-{}",
             uuid::Uuid::new_v4().simple()
         ));
         std::fs::create_dir_all(&dir).unwrap();

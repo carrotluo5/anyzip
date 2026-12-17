@@ -1,7 +1,7 @@
 # binaries/ — 随附的 7-Zip 25.01 二进制
 
 这些文件由 `scripts/sync-binaries.mjs` 同步到 `gui/src-tauri/binaries/`，
-再由 Tauri 作为应用资源打包进 Unparanoia（macOS 只带 7zz）。
+再由 Tauri 作为应用资源打包进 Anyzip（macOS 只带 7zz）。
 **v0.3.1 起 Windows 版改为单 exe**：`crates/embedded-7z` 用 `include_bytes!` 把
 `win/7z.exe`、`win/7z.dll`、`7z-LICENSE.txt` 直接内嵌进 GUI/CLI exe，运行时解压到
 用户缓存目录再以子进程调用；便携包不再附带 sidecar 7z.exe/7z.dll。
@@ -54,12 +54,12 @@ LegalCopyright `Copyright (c) 1999-2025 Igor Pavlov`；PE 链接时间戳
   `ensure_7z() -> Result<Option<PathBuf>, Embedded7zError>`）；Windows 下用
   `include_bytes!` 内嵌 `win/7z.exe`、`win/7z.dll`、`7z-LICENSE.txt`，非 Windows
   返回 `Ok(None)`。
-- 首次运行把内嵌运行时解压到 `%LOCALAPPDATA%\Unparanoia\embedded-7z\25.01-r1\`
-  （可用 `UNPARANOIA_7Z_CACHE_DIR` 覆盖缓存根目录），之后复用；GUI 找不到时回退
+- 首次运行把内嵌运行时解压到 `%LOCALAPPDATA%\Anyzip\embedded-7z\25.01-r1\`
+  （可用 `ANYZIP_7Z_CACHE_DIR` 覆盖缓存根目录，兼容 `UPZIP_7Z_CACHE_DIR` / `UNPARANOIA_7Z_CACHE_DIR`），之后复用；GUI 找不到时回退
   外部 7-Zip 且不阻止启动，CLI 优先级 `--sevenzip` > 环境变量 > 内嵌 > 自动探测。
 - 已核对内嵌字节与本目录文件**逐字节一致**（v0.3.1 交叉编译产物上用 Python
   字节包含检测，`embedded=True`），见 docs/VERIFICATION.md §9。
-- 许可证：运行 `unparanoia-cli --licenses` 或 GUI 设置页「7-Zip 许可证」可查看。
+- 许可证：运行 `anyzip-cli --licenses` 或 GUI 设置页「7-Zip 许可证」可查看。
 
 ## 更新流程
 

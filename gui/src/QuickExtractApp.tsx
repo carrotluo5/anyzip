@@ -48,6 +48,10 @@ function isWindowsAgent(): boolean {
   return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
 }
 
+function isMacAgent(): boolean {
+  return typeof navigator !== "undefined" && /Mac/i.test(navigator.userAgent);
+}
+
 export default function QuickExtractApp() {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [openFolder, setOpenFolder] = useState<boolean>(DEFAULT_SETTINGS.quickOpenFolder);
@@ -187,7 +191,7 @@ export default function QuickExtractApp() {
         /* ignore */
       }
 
-      const uSettings = await listen<Settings>("upzip://settings-changed", (ev) => {
+      const uSettings = await listen<Settings>("anyzip://settings-changed", (ev) => {
         if (disposed) return;
         const next = normalizeSettings(ev.payload);
         setSettings(next);
@@ -198,7 +202,7 @@ export default function QuickExtractApp() {
       if (disposed) uSettings();
       else unsubs.push(uSettings);
 
-      const uEvent = await listen<TaskEvent>("upzip://quick-event", (ev) => {
+      const uEvent = await listen<TaskEvent>("anyzip://quick-event", (ev) => {
         if (disposed) return;
         const payload = ev.payload;
         switch (payload.type) {
@@ -293,7 +297,7 @@ export default function QuickExtractApp() {
       if (disposed) uEvent();
       else unsubs.push(uEvent);
 
-      const uDone = await listen<QuickDonePayload>("upzip://quick-done", (ev) => {
+      const uDone = await listen<QuickDonePayload>("anyzip://quick-done", (ev) => {
         if (disposed) return;
         const done = ev.payload;
         runningRef.current = false;
@@ -320,7 +324,7 @@ export default function QuickExtractApp() {
       if (disposed) uDone();
       else unsubs.push(uDone);
 
-      const uOpen = await listen<OpenPathsPayload>("upzip://quick-open", (ev) => {
+      const uOpen = await listen<OpenPathsPayload>("anyzip://quick-open", (ev) => {
         if (!disposed) enqueueIncoming(ev.payload);
       });
       if (disposed) uOpen();
@@ -512,6 +516,7 @@ export default function QuickExtractApp() {
         : "准备就绪";
 
   const showCustomBar = isWindowsAgent();
+  const trashLabel = isMacAgent() ? "废纸篓" : "回收站";
 
   return (
     <div className={`quick-shell${showCustomBar ? " frameless" : ""}`}>
@@ -519,14 +524,14 @@ export default function QuickExtractApp() {
         <header className="quick-titlebar" data-tauri-drag-region>
           <div className="quick-brand" data-tauri-drag-region>
             <img src="/icon.png" alt="" width={16} height={16} />
-            <span>Upzip · 快速解压</span>
+            <span>Anyzip · 快速解压</span>
           </div>
           <div className="quick-controls">
             <button
               type="button"
               className="quick-main-link"
               onClick={() => void handleOpenMainWindow()}
-              title="打开 Upzip 主窗口"
+              title="打开 Anyzip 主窗口"
             >
               主窗口
             </button>
@@ -553,7 +558,7 @@ export default function QuickExtractApp() {
       ) : (
         <header className="quick-titlebar mac" data-tauri-drag-region>
           <span className="quick-brand-title" data-tauri-drag-region>
-            Upzip · 快速解压
+            Anyzip · 快速解压
           </span>
           <button
             type="button"
@@ -603,7 +608,7 @@ export default function QuickExtractApp() {
             <span className="quick-activity" title={activity}>
               {donePayload && !running
                 ? donePayload.deletedCount > 0
-                  ? `已解压并移至回收站（${donePayload.deletedCount} 个源文件）`
+                  ? `已解压并移至${trashLabel}（${donePayload.deletedCount} 个源文件）`
                   : donePayload.openTargets[0] ?? activity
                 : activity}
             </span>
@@ -618,7 +623,7 @@ export default function QuickExtractApp() {
               <input
                 type={showPw || CSS_MASK_SUPPORTED ? "text" : "password"}
                 className={
-                  "input-clean sm" + (!showPw && CSS_MASK_SUPPORTED ? " masked-secret" : "")
+                  "input-clean sm" + (!showPw && CSS_MASK_SUPPORTED ? " masked" : "")
                 }
                 placeholder={`输入「${basename(needsPwOutcomes[0].path)}」密码`}
                 value={inlinePw}
@@ -681,7 +686,7 @@ export default function QuickExtractApp() {
                 })
               }
             />
-            <span>解压后删除压缩文件（移至回收站）</span>
+            <span>解压后删除压缩文件（移至{trashLabel}）</span>
           </label>
           <label className="quick-check">
             <input

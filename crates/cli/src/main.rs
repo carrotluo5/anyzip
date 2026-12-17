@@ -1,7 +1,7 @@
-//! upzip-cli: unified batch decrypt/extract CLI.
+//! anyzip-cli: unified batch decrypt/extract CLI.
 //!
 //! Legacy (0.1.1) usage is preserved:
-//!   upzip-cli a.enc b.enc -p PASSWORD -o out [--json] [--inspect]
+//!   anyzip-cli a.enc b.enc -p PASSWORD -o out [--json] [--inspect]
 //!
 //! New subcommands (a bare path list is equivalent to "run"):
 //!   run PATH... [flags]                 batch decrypt/extract
@@ -10,7 +10,7 @@
 //!   config [--show|--path|--list-passwords|--add-password PW|--remove-password IDX]
 //!          [--set-password PW|--clear-password|--clear-passwords]
 //!   doctor [--sevenzip PATH]            environment self-check
-//!   cleanup-staging [--root DIR]...     remove .upzip-tmp-* leftovers
+//!   cleanup-staging [--root DIR]...     remove .anyzip-tmp-* / .upzip-tmp-* leftovers
 //!   --licenses                          print the embedded 7-Zip license text
 //!
 //! Processed-fingerprint skipping is opt-in: pass `--skip-processed` to skip files
@@ -27,19 +27,19 @@ use std::sync::{Arc, Mutex};
 
 use clap::{Args, Parser};
 
-use upzip_core::config::{
+use anyzip_core::config::{
     add_password as add_stored_password, clear_passwords, config_dir, config_file_path,
     load_passwords, remove_password_at, save_passwords,
 };
-use upzip_core::{
+use anyzip_core::{
     default_output_dir, inspect_file, parse_argon2_params, BatchSummary, FileOutcome,
 };
-use upzip_embedded_7z::{ensure_7z as ensure_embedded_7z, LICENSE_TEXT, SEVEN_ZIP_VERSION};
-use upzip_unpack_core::{
+use anyzip_embedded_7z::{ensure_7z as ensure_embedded_7z, LICENSE_TEXT, SEVEN_ZIP_VERSION};
+use anyzip_unpack_core::{
     archive_stem, expand_inputs, run_batch, util::human_bytes, CancelToken, ConflictPolicy,
     Detection, Engine, FileKind, LayoutPolicy, PasswordState, PauseGate, ProcessedStore, RunConfig,
-    Settings, SevenZip, Sink, Summary, TaskEvent, TaskOutcome, TaskStatus, MAX_NESTED_DEPTH,
-    TMP_PREFIX,
+    Settings, SevenZip, Sink, Summary, TaskEvent, TaskOutcome, TaskStatus, LEGACY_TMP_PREFIX,
+    MAX_NESTED_DEPTH, TMP_PREFIX,
 };
 
 const EXIT_OK: i32 = 0;
@@ -75,7 +75,7 @@ async fn dispatch(args: &[String]) -> i32 {
             EXIT_OK
         }
         Some("-V") | Some("--version") => {
-            println!("upzip-cli {}", env!("CARGO_PKG_VERSION"));
+            println!("anyzip-cli {}", env!("CARGO_PKG_VERSION"));
             EXIT_OK
         }
         Some("--licenses") => {
@@ -88,22 +88,22 @@ async fn dispatch(args: &[String]) -> i32 {
 
 fn print_help() {
     println!(
-        "upzip-cli {} - 统一批量解密/解压 CLI",
+        "anyzip-cli {} - 统一批量解密/解压 CLI",
         env!("CARGO_PKG_VERSION")
     );
     println!();
     println!("用法：");
-    println!("  upzip-cli [FILES...] [选项]          旧式用法：直接批量处理（等价 run）");
-    println!("  upzip-cli run [PATH...] [选项]       批量解密/解压文件与目录");
-    println!("  upzip-cli detect PATH... [--json]    识别类型、容器与加密状态");
-    println!("  upzip-cli inspect FILE... [--json]   打印 .enc 明文头信息");
-    println!("  upzip-cli config [选项]              查看/管理明文密码库（默认掩码显示）");
-    println!("  upzip-cli doctor [--sevenzip PATH]   环境自检（7-Zip、配置目录、detect）");
-    println!("  upzip-cli cleanup-staging [--root DIR]...");
-    println!("                                              清理 .upzip-tmp-* 残留");
-    println!("  upzip-cli --version");
+    println!("  anyzip-cli [FILES...] [选项]          旧式用法：直接批量处理（等价 run）");
+    println!("  anyzip-cli run [PATH...] [选项]       批量解密/解压文件与目录");
+    println!("  anyzip-cli detect PATH... [--json]    识别类型、容器与加密状态");
+    println!("  anyzip-cli inspect FILE... [--json]   打印 .enc 明文头信息");
+    println!("  anyzip-cli config [选项]              查看/管理明文密码库（默认掩码显示）");
+    println!("  anyzip-cli doctor [--sevenzip PATH]   环境自检（7-Zip、配置目录、detect）");
+    println!("  anyzip-cli cleanup-staging [--root DIR]...");
+    println!("                                              清理 .anyzip-tmp-* 残留");
+    println!("  anyzip-cli --version");
     println!(
-        "  upzip-cli --licenses                 打印内嵌 7-Zip 许可证（LGPL + unRAR 限制）"
+        "  anyzip-cli --licenses                 打印内嵌 7-Zip 许可证（LGPL + unRAR 限制）"
     );
     println!();
     println!("旧式兼容选项：-p/--password、-o/--output-dir、--conflict、--json、--inspect、");
@@ -120,10 +120,10 @@ fn print_help() {
     println!();
     println!("退出码：0 成功/跳过；1 有失败或缺少密码；2 用法/配置/环境错误；130 已取消");
     println!(
-        "环境变量：UPZIP_PASSWORD（密码；兼容 UNPARANOIA_PASSWORD / PARANOIA_ENC_PASSWORD）、"
+        "环境变量：ANYZIP_PASSWORD（密码；兼容 UPZIP_PASSWORD / UNPARANOIA_PASSWORD / PARANOIA_ENC_PASSWORD）、"
     );
-    println!("          UPZIP_7Z（兼容 UNPARANOIA_7Z，7-Zip 路径）、UPZIP_CONFIG_DIR（配置目录）");
-    println!("各子命令详情：upzip-cli <子命令> --help");
+    println!("          ANYZIP_7Z（兼容 UPZIP_7Z / UNPARANOIA_7Z，7-Zip 路径）、ANYZIP_CONFIG_DIR（配置目录）");
+    println!("各子命令详情：anyzip-cli <子命令> --help");
 }
 
 fn print_licenses() {
@@ -138,7 +138,7 @@ fn print_licenses() {
 
 fn argv_for(args: &[String]) -> Vec<String> {
     let mut argv = Vec::with_capacity(args.len() + 1);
-    argv.push("upzip-cli".to_string());
+    argv.push("anyzip-cli".to_string());
     argv.extend(args.iter().cloned());
     argv
 }
@@ -334,6 +334,7 @@ fn add_password(list: &mut Vec<String>, candidate: &str) {
 /// Environment password. The new name wins; the 0.1.x name is a fallback.
 fn env_password() -> Option<String> {
     for name in [
+        "ANYZIP_PASSWORD",
         "UPZIP_PASSWORD",
         "UNPARANOIA_PASSWORD",
         "PARANOIA_ENC_PASSWORD",
@@ -425,17 +426,17 @@ fn build_sevenzip(explicit: Option<PathBuf>) -> Result<SevenZip, i32> {
         .map_err(|message| {
             eprintln!("错误：{message}");
             eprintln!(
-                "提示：安装 7-Zip 后把 7zz/7z.exe 加入 PATH，或设置环境变量 UPZIP_7Z 指向可执行文件。"
+                "提示：安装 7-Zip 后把 7zz/7z.exe 加入 PATH，或设置环境变量 ANYZIP_7Z 指向可执行文件。"
             );
             EXIT_USAGE
         })
 }
 
-/// Resolve 7-Zip in priority order: explicit `--sevenzip` > `UPZIP_7Z` /
-/// `UNPARANOIA_7Z` environment variable (only when it points at an existing file) >
-/// the runtime embedded into the Windows single-file build (no-op on macOS/Linux) >
-/// the regular `SevenZip::locate` automatic search (app dir, bundled binaries/,
-/// PATH, common install dirs).
+/// Resolve 7-Zip in priority order: explicit `--sevenzip` > `ANYZIP_7Z` /
+/// `UPZIP_7Z` / `UNPARANOIA_7Z` environment variable (only when it points at an
+/// existing file) > the runtime embedded into the Windows single-file build
+/// (no-op on macOS/Linux) > the regular `SevenZip::locate` automatic search
+/// (app dir, bundled binaries/, PATH, common install dirs).
 fn resolve_sevenzip(explicit: Option<PathBuf>) -> Result<SevenZipChoice, String> {
     let explicit_path = explicit.clone();
 
@@ -473,7 +474,7 @@ fn resolve_sevenzip(explicit: Option<PathBuf>) -> Result<SevenZipChoice, String>
 }
 
 fn finish_sevenzip_resolution(
-    resolved: upzip_unpack_core::Result<SevenZip>,
+    resolved: anyzip_unpack_core::Result<SevenZip>,
     explicit: &Option<PathBuf>,
     embedded: Option<&Path>,
 ) -> Result<SevenZipChoice, String> {
@@ -485,9 +486,9 @@ fn finish_sevenzip_resolution(
         .map_err(|error| error.to_string())
 }
 
-/// First non-empty `UPZIP_7Z` / `UNPARANOIA_7Z` that points at an existing file.
+/// First non-empty `ANYZIP_7Z` / `UPZIP_7Z` / `UNPARANOIA_7Z` that points at an existing file.
 fn env_sevenzip_path() -> Option<PathBuf> {
-    for var in ["UPZIP_7Z", "UNPARANOIA_7Z"] {
+    for var in ["ANYZIP_7Z", "UPZIP_7Z", "UNPARANOIA_7Z"] {
         if let Some(raw) = std::env::var_os(var).filter(|value| !value.is_empty()) {
             let path = PathBuf::from(raw);
             if path.is_file() {
@@ -646,7 +647,7 @@ fn legacy_conflict_target(outcome: &TaskOutcome) -> String {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "upzip-cli",
+    name = "anyzip-cli",
     version,
     about = "Decrypt Paranoia File Encryption v4 (.enc) files and unpack archives (legacy mode)"
 )]
@@ -655,7 +656,7 @@ struct LegacyCli {
     #[arg(value_name = "FILES")]
     files: Vec<PathBuf>,
 
-    /// Password, repeatable (also UPZIP_PASSWORD / saved password library)
+    /// Password, repeatable (also ANYZIP_PASSWORD / saved password library)
     #[arg(short = 'p', long = "password", value_name = "PASSWORD")]
     passwords: Vec<String>,
 
@@ -713,13 +714,13 @@ async fn cmd_legacy(args: &[String]) -> i32 {
 
     if cli.files.is_empty() {
         eprintln!("error: no input files given");
-        eprintln!("提示：运行 upzip-cli --help 查看用法");
+        eprintln!("提示：运行 anyzip-cli --help 查看用法");
         return EXIT_USAGE;
     }
 
     let passwords = resolve_passwords(&cli.passwords);
     if passwords.is_empty() && inputs_look_encrypted(&cli.files) {
-        eprintln!("error: no password given (use -p/--password or UPZIP_PASSWORD)");
+        eprintln!("error: no password given (use -p/--password or ANYZIP_PASSWORD)");
         return EXIT_USAGE;
     }
 
@@ -745,7 +746,7 @@ async fn cmd_legacy(args: &[String]) -> i32 {
     // global processed.json so a later new-style batch or GUI run does not
     // silently skip files the user just decrypted through the legacy interface.
     let legacy_processed =
-        std::env::temp_dir().join(format!("upzip-cli-legacy-{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("anyzip-cli-legacy-{}.json", std::process::id()));
     cfg.processed_path = Some(legacy_processed.clone());
     if let Err(message) = apply_run_flags(&mut cfg, &cli.flags) {
         eprintln!("error: {message}");
@@ -1055,7 +1056,7 @@ struct RunCli {
     #[arg(value_name = "PATH")]
     inputs: Vec<PathBuf>,
 
-    /// Password, repeatable (also UPZIP_PASSWORD / saved password library)
+    /// Password, repeatable (also ANYZIP_PASSWORD / saved password library)
     #[arg(short = 'p', long = "password", value_name = "PASSWORD")]
     passwords: Vec<String>,
 
@@ -1069,7 +1070,7 @@ async fn cmd_run(args: &[String]) -> i32 {
         Err(code) => return code,
     };
     if cli.inputs.is_empty() {
-        eprintln!("错误：请提供要处理的文件或目录（用法：upzip-cli run PATH...）");
+        eprintln!("错误：请提供要处理的文件或目录（用法：anyzip-cli run PATH...）");
         return EXIT_USAGE;
     }
 
@@ -1287,7 +1288,7 @@ async fn cmd_detect(args: &[String]) -> i32 {
     let cancel = CancelToken::new();
     let mut failures = 0usize;
     for path in &cli.paths {
-        match upzip_unpack_core::detect(&sevenzip, path, &cancel).await {
+        match anyzip_unpack_core::detect(&sevenzip, path, &cancel).await {
             Ok(detection) => {
                 if cli.json {
                     match serde_json::to_string(&detection) {
@@ -1672,7 +1673,7 @@ async fn cmd_doctor(args: &[String]) -> i32 {
         Err(code) => return code,
     };
     let mut ok = true;
-    println!("upzip-cli {}", env!("CARGO_PKG_VERSION"));
+    println!("anyzip-cli {}", env!("CARGO_PKG_VERSION"));
     println!("平台：{} {}", std::env::consts::OS, std::env::consts::ARCH);
 
     match config_dir() {
@@ -1725,7 +1726,7 @@ async fn cmd_doctor(args: &[String]) -> i32 {
             ok = false;
             println!("7-Zip：未找到（{error}）");
             println!(
-                "提示：设置环境变量 UPZIP_7Z 指向 7zz/7z.exe，或把 7zz/7z.exe 放到应用同目录。"
+                "提示：设置环境变量 ANYZIP_7Z 指向 7zz/7z.exe，或把 7zz/7z.exe 放到应用同目录。"
             );
             None
         }
@@ -1733,12 +1734,12 @@ async fn cmd_doctor(args: &[String]) -> i32 {
 
     if let Some(sevenzip) = sevenzip {
         let temp =
-            std::env::temp_dir().join(format!("upzip-cli-doctor-{}.bin", std::process::id()));
+            std::env::temp_dir().join(format!("anyzip-cli-doctor-{}.bin", std::process::id()));
         let mut self_check_ok = false;
-        match std::fs::write(&temp, b"upzip-cli doctor self-check\n") {
+        match std::fs::write(&temp, b"anyzip-cli doctor self-check\n") {
             Ok(()) => {
                 let cancel = CancelToken::new();
-                match upzip_unpack_core::detect(&sevenzip, &temp, &cancel).await {
+                match anyzip_unpack_core::detect(&sevenzip, &temp, &cancel).await {
                     Ok(detection) => {
                         println!("detect 自检：通过（kind={}）", kind_name(&detection.kind));
                         self_check_ok = true;
@@ -1768,7 +1769,7 @@ async fn cmd_doctor(args: &[String]) -> i32 {
 // ---------------------------------------------------------------------------
 
 #[derive(Parser, Debug)]
-#[command(name = "cleanup-staging", about = "清理 .upzip-tmp-* 残留")]
+#[command(name = "cleanup-staging", about = "清理 .anyzip-tmp-* / .upzip-tmp-* 残留")]
 struct CleanupCli {
     /// Directories to scan (default: current directory), repeatable
     #[arg(long = "root", value_name = "DIR")]
@@ -1830,7 +1831,7 @@ fn cmd_cleanup(args: &[String]) -> i32 {
         eprintln!("错误：没有可清理的目录");
         return EXIT_USAGE;
     }
-    println!("共清理 {removed} 个 .upzip-tmp-* 残留（失败 {failed} 个）");
+    println!("共清理 {removed} 个临时残留（失败 {failed} 个）");
     if failed == 0 {
         EXIT_OK
     } else {
@@ -1849,7 +1850,7 @@ fn collect_staging(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if name.starts_with(TMP_PREFIX) {
+        if name.starts_with(TMP_PREFIX) || name.starts_with(LEGACY_TMP_PREFIX) {
             out.push(path);
             continue;
         }
@@ -1868,10 +1869,12 @@ mod tests {
     /// Environment mutation is process-wide; keep these tests serialised.
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    const ENV_VARS: [&str; 5] = [
+    const ENV_VARS: [&str; 7] = [
+        "ANYZIP_PASSWORD",
         "UPZIP_PASSWORD",
         "UNPARANOIA_PASSWORD",
         "PARANOIA_ENC_PASSWORD",
+        "ANYZIP_7Z",
         "UPZIP_7Z",
         "UNPARANOIA_7Z",
     ];
@@ -1884,7 +1887,7 @@ mod tests {
 
     fn touch(tag: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
-            "upzip-env-{tag}-{}-{}",
+            "anyzip-env-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1903,11 +1906,13 @@ mod tests {
         assert_eq!(env_password().as_deref(), Some("oldest"));
         std::env::set_var("UNPARANOIA_PASSWORD", "legacy");
         assert_eq!(env_password().as_deref(), Some("legacy"));
-        std::env::set_var("UPZIP_PASSWORD", "current");
+        std::env::set_var("UPZIP_PASSWORD", "prev");
+        assert_eq!(env_password().as_deref(), Some("prev"));
+        std::env::set_var("ANYZIP_PASSWORD", "current");
         assert_eq!(env_password().as_deref(), Some("current"));
         // Empty values never shadow a lower-priority name.
-        std::env::set_var("UPZIP_PASSWORD", "");
-        assert_eq!(env_password().as_deref(), Some("legacy"));
+        std::env::set_var("ANYZIP_PASSWORD", "");
+        assert_eq!(env_password().as_deref(), Some("prev"));
         clear_env();
     }
 
@@ -1916,13 +1921,17 @@ mod tests {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_env();
         let legacy = touch("legacy-7z");
+        let prev = touch("upzip-7z");
         let current = touch("current-7z");
         std::env::set_var("UNPARANOIA_7Z", &legacy);
         assert_eq!(env_sevenzip_path(), Some(legacy.clone()));
-        std::env::set_var("UPZIP_7Z", &current);
+        std::env::set_var("UPZIP_7Z", &prev);
+        assert_eq!(env_sevenzip_path(), Some(prev.clone()));
+        std::env::set_var("ANYZIP_7Z", &current);
         assert_eq!(env_sevenzip_path(), Some(current.clone()));
         clear_env();
         let _ = std::fs::remove_file(legacy);
+        let _ = std::fs::remove_file(prev);
         let _ = std::fs::remove_file(current);
     }
 }

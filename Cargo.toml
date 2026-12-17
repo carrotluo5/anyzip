@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core", "crates/unpack-core", "crates/embedded-7z", "crates/cli", "gui/src-tauri"]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.5"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/carrotluo5/upzip-desktop"
@@ -20,13 +20,13 @@ regex = "1"
 dirs = "6"
 clap = { version = "4", features = ["derive"] }
 tempfile = "3"
-upzip-core = { path = "crates/core" }
-upzip-unpack-core = { path = "crates/unpack-core" }
-upzip-embedded-7z = { path = "crates/embedded-7z" }
+anyzip-core = { path = "crates/core" }
+anyzip-unpack-core = { path = "crates/unpack-core" }
+anyzip-embedded-7z = { path = "crates/embedded-7z" }
 
 # Release profile shared by the CLI and the GUI app.
 # NOTE: the previous paranoia build used opt-level="s" + panic="abort"; the merged
-# build uses upzip's size/speed profile and unwinds so the GUI can catch panics in
+# build uses anyzip's size/speed profile and unwinds so the GUI can catch panics in
 # batch worker threads (see docs/DEV-CONTRACT.md "build profile changes").
 [profile.release]
 codegen-units = 1

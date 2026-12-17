@@ -1,4 +1,4 @@
-//! GitHub Releases self-updater for Upzip.
+//! GitHub Releases self-updater for Anyzip.
 //!
 //! Update flow:
 //! 1. `check_for_update` fetches `<repo>/releases/latest/download/latest.json`
@@ -6,8 +6,8 @@
 //!    releases), it falls back to `api.github.com/repos/<repo>/releases/latest`.
 //! 2. `download_update` streams the selected platform asset (`*-update.zip`
 //!    preferred, falling back to `*-setup.exe` / `*-portable.zip` / `.dmg` / `.app.zip`)
-//!    into `<local_data_dir>/Upzip/updates/` while computing SHA-256 and emitting
-//!    `upzip://update-progress`.
+//!    into `<local_data_dir>/Anyzip/updates/` while computing SHA-256 and emitting
+//!    `anyzip://update-progress`.
 //! 3. `apply_update` handles both `.zip` update packages (in-place binary swap +
 //!    auto-relaunch) and `.exe` NSIS installers (launches installer and exits)
 //!    on Windows; on macOS it reveals the downloaded archive in Finder.
@@ -30,7 +30,7 @@ use std::path::Path;
 use zip::ZipArchive;
 
 pub const DEFAULT_REPO: &str = "carrotluo5/upzip-desktop";
-pub const EVENT_UPDATE_PROGRESS: &str = "upzip://update-progress";
+pub const EVENT_UPDATE_PROGRESS: &str = "anyzip://update-progress";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -138,16 +138,18 @@ struct GithubAsset {
 }
 
 fn configured_repo() -> String {
-    std::env::var("UPZIP_UPDATE_REPO")
+    std::env::var("ANYZIP_UPDATE_REPO")
         .ok()
+        .or_else(|| std::env::var("UPZIP_UPDATE_REPO").ok())
         .map(|s| s.trim().trim_matches('/').to_string())
         .filter(|s| s.contains('/'))
         .unwrap_or_else(|| DEFAULT_REPO.to_string())
 }
 
 fn configured_manifest_override() -> Option<String> {
-    std::env::var("UPZIP_UPDATE_MANIFEST_URL")
+    std::env::var("ANYZIP_UPDATE_MANIFEST_URL")
         .ok()
+        .or_else(|| std::env::var("UPZIP_UPDATE_MANIFEST_URL").ok())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -268,7 +270,7 @@ fn url_host_and_path(url: &str) -> Option<(&str, &str)> {
 }
 
 /// Only allow HTTPS requests to our GitHub repo or GitHub's release asset CDN
-/// (or an explicit `UPZIP_UPDATE_MANIFEST_URL` origin when configured).
+/// (or an explicit `ANYZIP_UPDATE_MANIFEST_URL` / `UPZIP_UPDATE_MANIFEST_URL` origin when configured).
 pub fn is_allowed_github_url(url: &str, repo: &str, extra_manifest_url: Option<&str>) -> bool {
     let Some((host, path)) = url_host_and_path(url) else {
         return false;
@@ -321,7 +323,7 @@ fn sanitize_asset_name(name: &str) -> Result<String, String> {
 
 fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .user_agent(format!("Upzip/{}", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Anyzip/{}", env!("CARGO_PKG_VERSION")))
         .timeout(timeout)
         .build()
         .map_err(|error| format!("初始化 HTTP 客户端失败：{error}"))
@@ -450,12 +452,12 @@ fn pick_github_asset<'a>(assets: &'a [GithubAsset], platform_key: &str) -> Optio
 
 fn updates_dir() -> PathBuf {
     if let Some(local) = dirs::data_local_dir() {
-        return local.join("Upzip").join("updates");
+        return local.join("Anyzip").join("updates");
     }
-    if let Ok(cfg) = upzip_core::config::config_dir() {
+    if let Ok(cfg) = anyzip_core::config::config_dir() {
         return cfg.join("updates");
     }
-    std::env::temp_dir().join("upzip-updates")
+    std::env::temp_dir().join("anyzip-updates")
 }
 
 // ---------------------------------------------------------------- commands
@@ -672,8 +674,17 @@ pub async fn download_update(
 
 #[cfg(target_os = "windows")]
 fn ps_quote(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('\'', "''");
+    let cleaned = crate::quick::strip_verbatim_prefix(&path.to_string_lossy());
+    let s = cleaned.replace('\'', "''");
     format!("'{s}'")
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn encode_ps1_utf8_bom(script: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(3 + script.len());
+    out.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    out.extend_from_slice(script.as_bytes());
+    out
 }
 
 #[cfg(target_os = "windows")]
@@ -792,19 +803,22 @@ pub async fn apply_update(app: AppHandle, package_path: String) -> Result<ApplyU
         let staging_dir = updates_dir().join(format!("staging-{}", std::process::id()));
         extract_zip_for_update(&pkg, &staging_dir)?;
 
-        let staged_gui = find_staged_exe(&staging_dir, "Upzip.exe")
+        let staged_gui = find_staged_exe(&staging_dir, "Anyzip.exe")
+            .or_else(|| find_staged_exe(&staging_dir, "anyzip.exe"))
+            .or_else(|| find_staged_exe(&staging_dir, "Upzip.exe"))
             .or_else(|| find_staged_exe(&staging_dir, "upzip.exe"))
-            .ok_or_else(|| "更新包中未找到 Upzip.exe".to_string())?;
+            .ok_or_else(|| "更新包中未找到 Anyzip.exe".to_string())?;
         verify_pe_magic(&staged_gui)?;
 
-        let staged_cli = find_staged_exe(&staging_dir, "upzip-cli.exe");
+        let staged_cli = find_staged_exe(&staging_dir, "anyzip-cli.exe")
+            .or_else(|| find_staged_exe(&staging_dir, "upzip-cli.exe"));
         if let Some(ref cli) = staged_cli {
             verify_pe_magic(cli)?;
         }
 
-        let target_cli = target_dir.join("upzip-cli.exe");
+        let target_cli = target_dir.join("anyzip-cli.exe");
         let pid = std::process::id();
-        let script_path = std::env::temp_dir().join(format!("upzip-apply-{pid}.ps1"));
+        let script_path = std::env::temp_dir().join(format!("anyzip-apply-{pid}.ps1"));
         let backup_exe = current_exe.with_extension("exe.bak");
 
         let cli_block = match staged_cli {
@@ -847,7 +861,7 @@ pub async fn apply_update(app: AppHandle, package_path: String) -> Result<ApplyU
             staging_dir_q = ps_quote(&staging_dir),
         );
 
-        fs::write(&script_path, script.as_bytes())
+        fs::write(&script_path, encode_ps1_utf8_bom(&script))
             .map_err(|e| format!("写入更新脚本失败：{e}"))?;
 
         std::process::Command::new("powershell.exe")
@@ -935,6 +949,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ps1_encoding_prepends_utf8_bom_for_non_ascii_paths() {
+        let script = "$target = 'E:\\Agent项目\\anyzip\\Anyzip.exe'\n";
+        let bytes = encode_ps1_utf8_bom(script);
+        assert_eq!(&bytes[..3], &[0xEF, 0xBB, 0xBF]);
+        assert_eq!(std::str::from_utf8(&bytes[3..]).unwrap(), script);
+    }
+
+    #[test]
     fn semver_comparison_handles_v_prefix_and_prerelease() {
         assert!(is_newer_version("0.4.1", "0.4.2"));
         assert!(is_newer_version("0.4.1", "v0.5.0"));
@@ -955,12 +977,12 @@ mod tests {
           "notes": "Bug fixes",
           "platforms": {
             "windows-x86_64": {
-              "update_asset": "Upzip-0.4.2-win-x64-update.zip",
-              "update_url": "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Upzip-0.4.2-win-x64-update.zip",
+              "update_asset": "Anyzip-0.4.2-win-x64-update.zip",
+              "update_url": "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip-0.4.2-win-x64-update.zip",
               "update_sha256": "abc123",
               "update_size": 12345,
-              "full_asset": "Upzip-0.4.2-win-x64-portable.zip",
-              "full_url": "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Upzip-0.4.2-win-x64-portable.zip",
+              "full_asset": "Anyzip-0.4.2-win-x64-portable.zip",
+              "full_url": "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip-0.4.2-win-x64-portable.zip",
               "full_sha256": "def456",
               "full_size": 99999
             }
@@ -970,7 +992,7 @@ mod tests {
         let res = parse_manifest_result(manifest, DEFAULT_REPO, "0.4.1", "windows-x86_64");
         assert!(res.has_update);
         assert_eq!(res.latest_version, "0.4.2");
-        assert_eq!(res.asset_name.as_deref(), Some("Upzip-0.4.2-win-x64-update.zip"));
+        assert_eq!(res.asset_name.as_deref(), Some("Anyzip-0.4.2-win-x64-update.zip"));
         assert_eq!(res.package_kind.as_deref(), Some("update"));
         assert_eq!(res.asset_sha256.as_deref(), Some("abc123"));
         assert_eq!(res.asset_size, Some(12345));
@@ -979,81 +1001,81 @@ mod tests {
     #[test]
     fn github_asset_picker_prefers_update_zip_then_setup_exe_then_portable() {
         let setup_exe = GithubAsset {
-            name: "Upzip-0.5.2-win-x64-setup.exe".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Upzip-0.5.2-win-x64-setup.exe".into(),
+            name: "Anyzip-0.5.2-win-x64-setup.exe".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-setup.exe".into(),
             size: 12000,
         };
         let portable_zip = GithubAsset {
-            name: "Upzip-0.5.2-win-x64-portable.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Upzip-0.5.2-win-x64-portable.zip".into(),
+            name: "Anyzip-0.5.2-win-x64-portable.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-portable.zip".into(),
             size: 8000,
         };
         let update_zip = GithubAsset {
-            name: "Upzip-0.5.2-win-x64-update.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Upzip-0.5.2-win-x64-update.zip".into(),
+            name: "Anyzip-0.5.2-win-x64-update.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-update.zip".into(),
             size: 5000,
         };
         let assets = vec![portable_zip.clone(), setup_exe.clone(), update_zip.clone()];
         let (picked, kind) = pick_github_asset(&assets, "windows-x86_64").unwrap();
-        assert_eq!(picked.name, "Upzip-0.5.2-win-x64-update.zip");
+        assert_eq!(picked.name, "Anyzip-0.5.2-win-x64-update.zip");
         assert_eq!(kind, "update");
 
         let only_setup_and_portable = vec![portable_zip.clone(), setup_exe];
         let (picked_setup, kind_setup) =
             pick_github_asset(&only_setup_and_portable, "windows-x86_64").unwrap();
-        assert_eq!(picked_setup.name, "Upzip-0.5.2-win-x64-setup.exe");
+        assert_eq!(picked_setup.name, "Anyzip-0.5.2-win-x64-setup.exe");
         assert_eq!(kind_setup, "full");
 
         let only_portable = vec![portable_zip];
         let (picked2, kind2) = pick_github_asset(&only_portable, "windows-x86_64").unwrap();
-        assert_eq!(picked2.name, "Upzip-0.5.2-win-x64-portable.zip");
+        assert_eq!(picked2.name, "Anyzip-0.5.2-win-x64-portable.zip");
         assert_eq!(kind2, "full");
     }
 
     #[test]
     fn github_asset_picker_macos_prefers_update_zip_then_arch_dmg_then_legacy_app_zip() {
         let arm_dmg = GithubAsset {
-            name: "Upzip-0.6.0-macos-arm64.dmg".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-macos-arm64.dmg".into(),
+            name: "Anyzip-0.6.0-macos-arm64.dmg".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Anyzip-0.6.0-macos-arm64.dmg".into(),
             size: 6_500_000,
         };
         let x64_dmg = GithubAsset {
-            name: "Upzip-0.6.0-macos-x64.dmg".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-macos-x64.dmg".into(),
+            name: "Anyzip-0.6.0-macos-x64.dmg".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Anyzip-0.6.0-macos-x64.dmg".into(),
             size: 6_600_000,
         };
         let legacy_app_zip = GithubAsset {
-            name: "Upzip-0.5.1-macos-arm64.app.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.1/Upzip-0.5.1-macos-arm64.app.zip".into(),
+            name: "Anyzip-0.5.1-macos-arm64.app.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.1/Anyzip-0.5.1-macos-arm64.app.zip".into(),
             size: 6_200_000,
         };
         let update_zip = GithubAsset {
-            name: "Upzip-0.6.0-macos-arm64-update.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Upzip-0.6.0-macos-arm64-update.zip".into(),
+            name: "Anyzip-0.6.0-macos-arm64-update.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Anyzip-0.6.0-macos-arm64-update.zip".into(),
             size: 6_100_000,
         };
 
         let all = vec![x64_dmg.clone(), legacy_app_zip.clone(), arm_dmg.clone(), update_zip];
         let (picked_upd, kind_upd) = pick_github_asset(&all, "darwin-aarch64").unwrap();
-        assert_eq!(picked_upd.name, "Upzip-0.6.0-macos-arm64-update.zip");
+        assert_eq!(picked_upd.name, "Anyzip-0.6.0-macos-arm64-update.zip");
         assert_eq!(kind_upd, "update");
 
         let no_upd = vec![x64_dmg, legacy_app_zip.clone(), arm_dmg];
         let (picked_dmg, kind_dmg) = pick_github_asset(&no_upd, "darwin-aarch64").unwrap();
-        assert_eq!(picked_dmg.name, "Upzip-0.6.0-macos-arm64.dmg");
+        assert_eq!(picked_dmg.name, "Anyzip-0.6.0-macos-arm64.dmg");
         assert_eq!(kind_dmg, "full");
 
         let only_legacy = vec![legacy_app_zip];
         let (picked_legacy, kind_legacy) =
             pick_github_asset(&only_legacy, "darwin-aarch64").unwrap();
-        assert_eq!(picked_legacy.name, "Upzip-0.5.1-macos-arm64.app.zip");
+        assert_eq!(picked_legacy.name, "Anyzip-0.5.1-macos-arm64.app.zip");
         assert_eq!(kind_legacy, "full");
     }
 
     #[test]
     fn allowed_url_check_blocks_untrusted_hosts_and_repos() {
         assert!(is_allowed_github_url(
-            "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Upzip.zip",
+            "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip.zip",
             DEFAULT_REPO,
             None
         ));
@@ -1063,7 +1085,7 @@ mod tests {
             None
         ));
         assert!(!is_allowed_github_url(
-            "http://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Upzip.zip",
+            "http://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip.zip",
             DEFAULT_REPO,
             None
         ));

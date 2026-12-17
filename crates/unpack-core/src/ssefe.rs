@@ -6,7 +6,7 @@
 //! * decrypt a container to a temporary inner ZIP (`decrypt_to_temp`) that the normal
 //!   7-Zip list/plan/extract pipeline can consume.
 //!
-//! This is the only module that talks to `upzip_core`; everything above works on
+//! This is the only module that talks to `anyzip_core`; everything above works on
 //! the returned plain values.
 //!
 //! Security note: the decrypted plaintext ZIP is written to a `TMP_PREFIX`-named file next
@@ -19,8 +19,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use upzip_core::error::DecryptError;
-use upzip_core::format::{
+use anyzip_core::error::DecryptError;
+use anyzip_core::format::{
     parse_argon2_params, parse_header, ALGORITHM_AES_256, FORMAT_VERSION, HEADER_LEN, MAGIC,
     SALT_LEN,
 };
@@ -125,7 +125,7 @@ pub enum SsefeError {
 }
 
 impl SsefeError {
-    /// Stable machine readable kind (mirrors `upzip_core::DecryptError::kind`).
+    /// Stable machine readable kind (mirrors `anyzip_core::DecryptError::kind`).
     pub fn kind(&self) -> &'static str {
         match self {
             SsefeError::Cancelled => "cancelled",
@@ -190,7 +190,7 @@ impl From<DecryptError> for SsefeError {
 /// Errors other than `WrongPassword` (bad/truncated container) are propagated so the
 /// engine can distinguish "no candidate matched" from "the file itself is broken".
 pub fn verify_password(input: &Path, password: &str) -> Result<bool, SsefeError> {
-    match upzip_core::verify_password(input, password) {
+    match anyzip_core::verify_password(input, password) {
         Ok(()) => Ok(true),
         Err(DecryptError::WrongPassword) => Ok(false),
         Err(error) => Err(SsefeError::from(error)),
@@ -202,8 +202,8 @@ pub fn verify_password(input: &Path, password: &str) -> Result<bool, SsefeError>
 pub fn verify_password_keys(
     input: &Path,
     password: &str,
-) -> Result<Option<upzip_core::Keys>, SsefeError> {
-    match upzip_core::verify_password_keys(input, password) {
+) -> Result<Option<anyzip_core::Keys>, SsefeError> {
+    match anyzip_core::verify_password_keys(input, password) {
         Ok(keys) => Ok(Some(keys)),
         Err(DecryptError::WrongPassword) => Ok(None),
         Err(error) => Err(SsefeError::from(error)),
@@ -213,7 +213,7 @@ pub fn verify_password_keys(
 /// Length of the Paranoia v4 plaintext checkcode that precedes the inner ZIP.
 const PLAINTEXT_CHECKCODE_LEN: usize = 32;
 
-/// Normalize the archive produced by `upzip_core::decrypt_to_archive`.
+/// Normalize the archive produced by `anyzip_core::decrypt_to_archive`.
 ///
 /// The core currently writes the *whole* plaintext, whose first 32 bytes are the
 /// `[a-z0-9]` checkcode, so the inner ZIP starts at offset 32. 7-Zip refuses a ZIP with a
@@ -314,7 +314,7 @@ pub async fn decrypt_to_path(
 pub async fn decrypt_to_path_with_keys(
     input: &Path,
     password: &str,
-    keys: Option<upzip_core::Keys>,
+    keys: Option<anyzip_core::Keys>,
     out_path: &Path,
     cancel: &CancelToken,
     on_percent: &mut (dyn FnMut(u8) + Send),
@@ -348,9 +348,9 @@ pub async fn decrypt_to_path_with_keys(
         };
         let keys = match keys {
             Some(k) => k,
-            None => upzip_core::verify_password_keys(&input_owned, &password_owned)?,
+            None => anyzip_core::verify_password_keys(&input_owned, &password_owned)?,
         };
-        upzip_core::decrypt_to_archive_with_keys(
+        anyzip_core::decrypt_to_archive_with_keys(
             &input_owned,
             &keys,
             &out_owned,
@@ -419,7 +419,7 @@ pub async fn decrypt_to_temp_with_keys(
     id: u64,
     input: &Path,
     password: &str,
-    keys: Option<upzip_core::Keys>,
+    keys: Option<anyzip_core::Keys>,
     staging_parent: Option<&Path>,
     cancel: &CancelToken,
     emit: &mut (dyn FnMut(TaskEvent) + Send),

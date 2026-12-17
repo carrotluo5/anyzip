@@ -411,7 +411,12 @@ pub fn now_secs() -> u64 {
 }
 
 pub fn data_dir() -> PathBuf {
-    for var in ["UPZIP_DATA_DIR", "UNPARANOIA_DATA_DIR", "PARANOIA_DATA_DIR"] {
+    for var in [
+        "ANYZIP_DATA_DIR",
+        "UPZIP_DATA_DIR",
+        "UNPARANOIA_DATA_DIR",
+        "PARANOIA_DATA_DIR",
+    ] {
         if let Ok(p) = std::env::var(var) {
             if !p.trim().is_empty() {
                 return PathBuf::from(p);
@@ -420,7 +425,7 @@ pub fn data_dir() -> PathBuf {
     }
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("upzip")
+        .join("anyzip")
 }
 
 /// Guard for `std::fs` calls that carry a path for context.
@@ -437,7 +442,7 @@ mod tests {
     #[test]
     fn free_space_resolves_existing_dirs_and_future_children() {
         let dir = std::env::temp_dir();
-        let missing = dir.join(format!("upzip-free-space-{}/nested", std::process::id()));
+        let missing = dir.join(format!("anyzip-free-space-{}/nested", std::process::id()));
         #[cfg(any(unix, windows))]
         {
             let free = free_space(&dir).expect("free space for the temp dir");

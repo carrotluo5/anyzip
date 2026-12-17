@@ -1,5 +1,5 @@
 [package]
-name = "upzip-cli"
+name = "anyzip-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,13 +7,13 @@ description = "Headless CLI: batch extraction of archives, masked archives and P
 repository.workspace = true
 
 [[bin]]
-name = "upzip-cli"
+name = "anyzip-cli"
 path = "src/main.rs"
 
 [dependencies]
-upzip-core = { workspace = true }
-upzip-embedded-7z = { workspace = true }
-upzip-unpack-core = { workspace = true }
+anyzip-core = { workspace = true }
+anyzip-embedded-7z = { workspace = true }
+anyzip-unpack-core = { workspace = true }
 clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

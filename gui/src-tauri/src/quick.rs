@@ -3,7 +3,7 @@
 //! actions.
 //!
 //! Runs on its own Tauri WebviewWindow (`index.html?window=quick`) and background
-//! thread (`upzip-quick`) so double-clicking an archive or invoking a right-click
+//! thread (`anyzip-quick`) so double-clicking an archive or invoking a right-click
 //! action when the main window is hidden does not flash or block the main queue.
 
 use std::collections::HashSet;
@@ -13,17 +13,17 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
-use upzip_unpack_core as unpack;
-use upzip_unpack_core::{
+use anyzip_unpack_core as unpack;
+use anyzip_unpack_core::{
     expand_inputs, run_batch, CancelToken, Engine, LayoutPolicy, PauseGate, SevenZip, Sink,
     Summary, TaskEvent, TaskOutcome, TaskStatus,
 };
 
 pub const QUICK_WINDOW_LABEL: &str = "quick-extract";
-pub const EVENT_QUICK_TASK: &str = "upzip://quick-event";
-pub const EVENT_QUICK_DONE: &str = "upzip://quick-done";
-pub const EVENT_QUICK_OPEN: &str = "upzip://quick-open";
-pub const EVENT_SETTINGS_CHANGED: &str = "upzip://settings-changed";
+pub const EVENT_QUICK_TASK: &str = "anyzip://quick-event";
+pub const EVENT_QUICK_DONE: &str = "anyzip://quick-done";
+pub const EVENT_QUICK_OPEN: &str = "anyzip://quick-open";
+pub const EVENT_SETTINGS_CHANGED: &str = "anyzip://settings-changed";
 
 pub struct QuickState {
     pub running: AtomicBool,
@@ -105,7 +105,7 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<(), String> {
         QUICK_WINDOW_LABEL,
         tauri::WebviewUrl::App("index.html?window=quick".into()),
     )
-    .title("Upzip 解压")
+    .title("Anyzip 解压")
     .inner_size(468.0, 316.0)
     .center()
     .resizable(false)
@@ -263,6 +263,7 @@ pub fn open_folder_or_select(path: &Path) -> Result<(), String> {
     crate::reveal_path_impl(&path.to_string_lossy())
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn strip_verbatim_prefix(raw: &str) -> String {
     if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{rest}");
@@ -275,6 +276,7 @@ pub fn strip_verbatim_prefix(raw: &str) -> String {
 
 /// Encode file paths into a Windows double-NUL-terminated UTF-16 buffer suitable
 /// for `SHFILEOPSTRUCTW.pFrom`.
+#[cfg(any(target_os = "windows", test))]
 pub fn encode_double_null_utf16(paths: &[PathBuf]) -> Vec<u16> {
     let mut buf = Vec::new();
     for path in paths {
@@ -295,6 +297,32 @@ pub fn encode_double_null_utf16(paths: &[PathBuf]) -> Vec<u16> {
     }
     buf.push(0);
     buf
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn absolutize_paths(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut cwd: Option<PathBuf> = None;
+    let mut out = Vec::with_capacity(paths.len());
+    for path in paths {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        if path.is_absolute() {
+            out.push(path.clone());
+        } else {
+            let base = match &cwd {
+                Some(dir) => dir.clone(),
+                None => {
+                    let dir = std::env::current_dir()
+                        .map_err(|e| format!("无法获取当前工作目录：{e}"))?;
+                    cwd = Some(dir.clone());
+                    dir
+                }
+            };
+            out.push(base.join(path));
+        }
+    }
+    Ok(out)
 }
 
 pub fn move_paths_to_trash(paths: &[PathBuf]) -> Result<usize, String> {
@@ -333,24 +361,62 @@ pub fn move_paths_to_trash(paths: &[PathBuf]) -> Result<usize, String> {
 
     #[cfg(target_os = "macos")]
     {
-        let mut moved = 0usize;
-        for path in paths {
-            let escaped = path
-                .to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"");
-            let script = format!("tell application \"Finder\" to delete POSIX file \"{escaped}\"");
-            let status = std::process::Command::new("osascript")
-                .args(["-e", &script])
-                .status()
-                .map_err(|e| format!("调用废纸篓失败：{e}"))?;
-            if status.success() {
-                moved += 1;
-            } else {
-                return Err(format!("将 {} 移至废纸篓失败", path.display()));
-            }
+        let abs_paths = absolutize_paths(paths)?;
+        if abs_paths.is_empty() {
+            return Ok(0);
         }
-        Ok(moved)
+        let trash_bin = Path::new("/usr/bin/trash");
+        if trash_bin.is_file() {
+            let output = std::process::Command::new(trash_bin)
+                .args(&abs_paths)
+                .output()
+                .map_err(|e| format!("调用废纸篓失败：{e}"))?;
+            if output.status.success() {
+                return Ok(abs_paths.len());
+            }
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            } else {
+                stderr
+            };
+            return Err(if detail.is_empty() {
+                format!("移至废纸篓失败（退出码 {}）", output.status)
+            } else {
+                format!("移至废纸篓失败：{detail}")
+            });
+        }
+
+        let output = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "tell application \"Finder\"",
+                "-e",
+                "repeat with p in argv",
+                "-e",
+                "delete POSIX file (p as text)",
+                "-e",
+                "end repeat",
+                "-e",
+                "end tell",
+                "-e",
+                "end run",
+            ])
+            .args(&abs_paths)
+            .output()
+            .map_err(|e| format!("调用废纸篓失败：{e}"))?;
+        if output.status.success() {
+            Ok(abs_paths.len())
+        } else {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            Err(if stderr.is_empty() {
+                "将源压缩包移至废纸篓失败".into()
+            } else {
+                format!("将源压缩包移至废纸篓失败：{stderr}")
+            })
+        }
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -452,7 +518,7 @@ pub fn quick_start(
     crate::append_log_line(&format!("快速解压开始：共 {total} 个文件"));
 
     std::thread::Builder::new()
-        .name("upzip-quick".into())
+        .name("anyzip-quick".into())
         .spawn(move || {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_quick_thread(handle, engine, files, cancel, gate, total);
@@ -542,7 +608,14 @@ fn run_quick_thread(
             match move_paths_to_trash(&sources) {
                 Ok(n) => {
                     deleted_count = n;
-                    crate::append_log_line(&format!("快速解压：已将 {n} 个源压缩文件移至回收站"));
+                    let trash_name = if cfg!(target_os = "macos") {
+                        "废纸篓"
+                    } else {
+                        "回收站"
+                    };
+                    crate::append_log_line(&format!(
+                        "快速解压：已将 {n} 个源压缩文件移至{trash_name}"
+                    ));
                 }
                 Err(err) => {
                     crate::append_log_line(&format!("快速解压删除源文件失败：{err}"));
@@ -632,7 +705,7 @@ pub fn show_main_window(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use upzip_unpack_core::Detection;
+    use anyzip_unpack_core::Detection;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let stamp = std::time::SystemTime::now()
@@ -640,7 +713,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "upzip-quick-{tag}-{}-{stamp}",
+            "anyzip-quick-{tag}-{}-{stamp}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -767,5 +840,25 @@ mod tests {
         assert!(wide.ends_with(&[0, 0]));
         let decoded = String::from_utf16_lossy(&wide[..wide.len() - 2]);
         assert_eq!(decoded, r"C:\a.zip");
+    }
+
+    #[test]
+    fn move_paths_to_trash_empty_is_noop() {
+        assert_eq!(move_paths_to_trash(&[]).unwrap(), 0);
+    }
+
+    #[test]
+    fn absolutize_paths_skips_empty_and_prepends_cwd_for_relative() {
+        let abs = std::env::temp_dir().join("already-abs.zip");
+        let resolved = absolutize_paths(&[
+            PathBuf::from(""),
+            PathBuf::from("-odd.zip"),
+            abs.clone(),
+        ])
+        .unwrap();
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved[0].is_absolute());
+        assert!(!resolved[0].to_string_lossy().starts_with('-'));
+        assert_eq!(resolved[1], abs);
     }
 }
