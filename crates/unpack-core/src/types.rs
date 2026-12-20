@@ -4,14 +4,20 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum ConflictPolicy {
-    /// Never touch existing files; give the extracted item a free name (`name_1`).
+    /// Never touch existing files; give the extracted item a free name (`name (1)`).
     Rename,
     /// Keep what is already there, drop the freshly extracted item.
     Skip,
-    /// Replace existing files/folders with the extracted ones.
+    /// Replace existing files with the extracted ones (type conflicts still protected).
     Overwrite,
+    /// Only replace an existing file when both timestamps are reliable and incoming is newer.
+    OverwriteOlder,
+    /// Only replace an existing file when incoming file is strictly larger.
+    KeepLarger,
+    /// Prompt interactively for each conflict (falls back to Skip when non-interactive).
+    Ask,
 }
 
 impl Default for ConflictPolicy {
@@ -110,10 +116,100 @@ pub struct Detection {
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Success,
+    PartialSuccess,
     Skipped,
     NeedsPassword,
     Failed,
     Cancelled,
+}
+
+/// Metadata for a single volume belonging to a split archive family.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitVolumeInfo {
+    pub index: u32,
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Logical summary of a split / multi-volume archive family.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SplitGroupInfo {
+    pub family_id: String,
+    pub display_name: String,
+    pub format: String,
+    pub encrypted: bool,
+    pub volumes: Vec<SplitVolumeInfo>,
+    pub expected_volumes: Option<u32>,
+    pub missing_first: bool,
+    pub missing_hint: Option<String>,
+    pub total_bytes: u64,
+}
+
+/// Immutable identity snapshot for a preserved intermediate file created by a
+/// task when nested extraction stops early. Used to detect tampering/replacement
+/// before resuming and before cleaning up intermediates.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetainedFileRecord {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+    #[serde(default)]
+    pub mtime_ms: Option<u64>,
+    #[serde(default)]
+    pub volume_id: Option<u64>,
+    #[serde(default)]
+    pub file_id: Option<u64>,
+}
+
+/// Machine-readable reason why verifying a [`NestedPending`] state failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NestedVerifyFailureKind {
+    MissingVolume,
+    InputChanged,
+    InputMissing,
+    UnverifiableIdentity,
+    InvalidRecord,
+    Expired,
+}
+
+/// State persisted on a task outcome when the outer layer succeeded and was
+/// landed cleanly, but an inner nested archive still needs follow-up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NestedPending {
+    #[serde(default)]
+    pub resume_id: String,
+    #[serde(default)]
+    pub origin_path: PathBuf,
+    pub depth: usize,
+    #[serde(default)]
+    pub consumed_depth: usize,
+    #[serde(default)]
+    pub max_depth: usize,
+    #[serde(default)]
+    pub layout: LayoutPolicy,
+    #[serde(default)]
+    pub conflict: ConflictPolicy,
+    #[serde(default)]
+    pub output_root: Option<PathBuf>,
+    pub inner_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub retained_files: Vec<RetainedFileRecord>,
+    #[serde(default)]
+    pub is_split: bool,
+    #[serde(default)]
+    pub expected_first_name: Option<String>,
+    pub resume_entry: PathBuf,
+    pub dest_dir: PathBuf,
+    pub reason: String,
+    /// `"needs_password" | "missing_volume" | "max_depth" | "extract_failed"`
+    pub cause: String,
+    pub missing_hint: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -130,6 +226,21 @@ pub struct TaskOutcome {
     pub dest: Option<PathBuf>,
     pub files: usize,
     pub bytes: u64,
+    #[serde(default)]
+    pub skipped_files: usize,
+    #[serde(default)]
+    pub renamed_items: usize,
+    /// Concrete top-level paths actually landed on disk (including renamed names
+    /// and final nested cascade outputs).
+    #[serde(default)]
+    pub outputs: Vec<PathBuf>,
+    /// True when warnings/skips/type-conflicts/incomplete nesting affect the
+    /// completeness of the extracted result.
+    #[serde(default)]
+    pub integrity_issues: bool,
+    /// Set when outer extraction succeeded but an inner archive stopped early.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_pending: Option<NestedPending>,
     pub reason: Option<String>,
     pub password_source: Option<String>,
     pub passwords_tried: usize,
@@ -145,6 +256,8 @@ pub enum TaskEvent {
         id: u64,
         path: PathBuf,
         size: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        split: Option<SplitGroupInfo>,
     },
     TaskStage {
         id: u64,
@@ -159,6 +272,10 @@ pub enum TaskEvent {
         id: u64,
         percent: Option<u8>,
         line: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        processed_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
     },
     TaskPasswordAttempt {
         id: u64,
@@ -183,6 +300,8 @@ pub enum TaskEvent {
 pub struct Summary {
     pub total: usize,
     pub success: usize,
+    #[serde(default)]
+    pub partial_success: usize,
     pub skipped: usize,
     pub needs_password: usize,
     pub failed: usize,
@@ -197,6 +316,7 @@ impl Summary {
         self.bytes += o.bytes;
         match o.status {
             Some(TaskStatus::Success) => self.success += 1,
+            Some(TaskStatus::PartialSuccess) => self.partial_success += 1,
             Some(TaskStatus::Skipped) => self.skipped += 1,
             Some(TaskStatus::NeedsPassword) => self.needs_password += 1,
             Some(TaskStatus::Failed) => self.failed += 1,
@@ -209,6 +329,16 @@ impl Summary {
 /// Upper bound for nested cascade depth (protects against archive bombs).
 pub const MAX_NESTED_DEPTH: usize = 8;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ConcurrencyMode {
+    /// Fixed concurrency controlled by `jobs`.
+    #[default]
+    Manual,
+    /// Dynamic storage- and throughput-aware scheduling.
+    Auto,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunConfig {
     /// Where to extract. `None` = next to each archive.
@@ -217,6 +347,9 @@ pub struct RunConfig {
     pub layout: LayoutPolicy,
     /// Concurrent archives.
     pub jobs: usize,
+    /// Manual fixed concurrency vs dynamic auto-tuning.
+    #[serde(default)]
+    pub concurrency_mode: ConcurrencyMode,
     /// Keep the staging directory when extraction failed (for inspection).
     pub keep_broken: bool,
     /// Try the empty password as a last resort (off by default: 7-Zip treats an empty
@@ -270,6 +403,7 @@ impl Default for RunConfig {
             conflict: ConflictPolicy::default(),
             layout: LayoutPolicy::default(),
             jobs: 2,
+            concurrency_mode: ConcurrencyMode::Manual,
             keep_broken: false,
             try_empty_password: false,
             skip_processed: false,

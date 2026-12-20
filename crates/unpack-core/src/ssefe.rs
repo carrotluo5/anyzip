@@ -439,10 +439,13 @@ pub async fn decrypt_to_temp_with_keys(
         uuid::Uuid::new_v4().simple()
     ));
 
+    let input_size = std::fs::metadata(input).map(|m| m.len()).ok();
     emit(TaskEvent::TaskProgress {
         id,
         percent: Some(0),
         line: "SSEFE v4 解密 0%".to_string(),
+        processed_bytes: Some(0),
+        total_bytes: input_size,
     });
     {
         let mut last_percent: i16 = 0;
@@ -452,10 +455,13 @@ pub async fn decrypt_to_temp_with_keys(
                 return;
             }
             last_percent = i16::from(percent);
+            let done_b = input_size.map(|sz| ((u128::from(sz) * u128::from(percent)) / 100) as u64);
             emit(TaskEvent::TaskProgress {
                 id,
                 percent: Some(percent),
                 line: format!("SSEFE v4 解密 {percent}%"),
+                processed_bytes: done_b,
+                total_bytes: input_size,
             });
         };
         decrypt_to_path_with_keys(input, password, keys, &out_zip, cancel, &mut on_percent).await?;
@@ -474,6 +480,8 @@ pub async fn decrypt_to_temp_with_keys(
         id,
         percent: Some(100),
         line: "SSEFE v4 解密完成".to_string(),
+        processed_bytes: input_size,
+        total_bytes: input_size,
     });
     Ok(guard.disarm())
 }

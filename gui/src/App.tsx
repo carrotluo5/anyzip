@@ -7,13 +7,17 @@ import { confirm as confirmDialog, open as openDialog } from "@tauri-apps/plugin
 import {
   AppInfo,
   BatchState,
+  ConflictClearedPayload,
+  ConflictPromptDto,
   DEFAULT_SETTINGS,
   Detection,
   EMPTY_COUNTS,
+  HistoryRecord,
   LayoutMode,
   LiveCounts,
+  NestedResumeCheckDto,
   OpenPathsPayload,
-  REQUEUE,
+  ScanBatchPayload,
   Settings,
   StartRequest,
   Summary,
@@ -21,6 +25,9 @@ import {
   TaskEvent,
   ThemeMode,
 } from "./types";
+import { EventCoalescer, type QueueFilter, TaskIndex } from "./task-store";
+import { ScanLifecycleManager } from "./scan-lifecycle";
+import { BatchThroughputMeter, type ThroughputSnapshot } from "./throughput";
 import {
   applyTheme,
   asPathList,
@@ -28,6 +35,8 @@ import {
   basename,
   bootstrapTheme,
   errText,
+  formatEta,
+  formatSpeed,
   humanBytes,
   kindLabel,
   normalizeSettings,
@@ -38,13 +47,17 @@ import {
 } from "./utils";
 import {
   FINISHED_TASK_RESET,
+  type SettledBatchSnapshot,
+  computeMainBatchProgress,
   displayVersion,
   finishedPercent,
+  isHistorySkipReason,
   isPasswordEmpty,
   mergeOpenPayloads,
   passwordToSubmit,
 } from "./task-logic";
 import {
+  HistoryIcon,
   KeyIcon,
   LogIcon,
   MonitorIcon,
@@ -61,11 +74,34 @@ import { QueueCanvas } from "./components/QueueCanvas";
 import { PasswordsDrawer } from "./components/PasswordsDrawer";
 import { LogsDrawer } from "./components/LogsDrawer";
 import { SettingsDrawer } from "./components/SettingsDrawer";
+import { HistoryDrawer } from "./components/HistoryDrawer";
+import { PreviewDrawer } from "./components/PreviewDrawer";
+import { ConflictDialog } from "./components/ConflictDialog";
+import { TaskContextMenu, type ContextMenuState } from "./components/TaskContextMenu";
 import "./App.css";
 
 export { bootstrapTheme };
 
-type DrawerPanel = "passwords" | "logs" | "settings" | null;
+type DrawerPanel = "passwords" | "history" | "logs" | "settings" | null;
+
+function formatThroughputSummary(snap: ThroughputSnapshot): string {
+  if (snap.paused) return "已暂停";
+  const bytesPart = snap.totalKnown
+    ? `${humanBytes(snap.processedBytes)} / ${humanBytes(snap.totalBytes)}`
+    : snap.processedBytes > 0
+      ? `已处理 ${humanBytes(snap.processedBytes)}`
+      : "";
+  if (snap.waitingInput && snap.speedBps <= 0) {
+    return ["等待冲突选择…", bytesPart].filter(Boolean).join(" · ");
+  }
+  const prefix = snap.waitingInput ? "等待选择 · 其余任务进行中" : "";
+  if (snap.stale) {
+    return [prefix, "估算中…", bytesPart].filter(Boolean).join(" · ");
+  }
+  const speedPart = snap.speedBps > 0 ? formatSpeed(snap.speedBps) : "估算中…";
+  const etaPart = snap.etaSeconds != null ? formatEta(snap.etaSeconds) : snap.estimating ? "估算中…" : "";
+  return [prefix, speedPart, bytesPart, etaPart].filter(Boolean).join(" · ");
+}
 
 interface StartOptions {
   settingsOverride?: Partial<Settings>;
@@ -73,6 +109,7 @@ interface StartOptions {
   rememberPasswordOverride?: boolean;
 }
 
+const UI_FLUSH_MS = 80;
 const AUTO_START_KEY = "anyzip.autoStart";
 const LEGACY_AUTO_START_KEY = "upzip.autoStart";
 
@@ -119,34 +156,113 @@ export default function App() {
   const [rememberPassword, setRememberPassword] = useState(false);
   const [passwords, setPasswords] = useState<string[]>([]);
   const [iconOk, setIconOk] = useState(true);
-  const [tasks, setTasks] = useState<Task[]>([]);
+  const [listVersion, setListVersion] = useState(0);
   const [logs, setLogs] = useState<string[]>([]);
   const [running, setRunning] = useState(false);
   const [paused, setPaused] = useState(false);
   const [summary, setSummary] = useState<Summary | null>(null);
+  const [settledBatch, setSettledBatch] = useState<SettledBatchSnapshot | null>(null);
   const [live, setLive] = useState<LiveCounts>({ ...EMPTY_COUNTS });
   const [batchKeys, setBatchKeys] = useState<string[]>([]);
   const [skipNotice, setSkipNotice] = useState<string[] | null>(null);
   const [activity, setActivity] = useState("");
+  const [scanState, setScanState] = useState<{
+    active: boolean;
+    found: number;
+    source: string;
+  } | null>(null);
   const [dragging, setDragging] = useState(false);
   const [drawer, setDrawer] = useState<DrawerPanel>(null);
+  const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [conflictPrompt, setConflictPrompt] = useState<ConflictPromptDto | null>(null);
+  const [historyRecords, setHistoryRecords] = useState<HistoryRecord[]>([]);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [throughputText, setThroughputText] = useState("");
   const [toast, setToast] = useState<string | null>(null);
   const [maximized, setMaximized] = useState(false);
   const [updateAvailable, setUpdateAvailable] = useState(false);
 
-  const idKey = useRef<Map<number, string>>(new Map());
-  const tasksRef = useRef<Task[]>([]);
+  const taskIndexRef = useRef<TaskIndex>(new TaskIndex());
+  const throughputRef = useRef<BatchThroughputMeter>(new BatchThroughputMeter());
+  const resumeOriginKeyRef = useRef<string | null>(null);
+  const historySkippedKeysRef = useRef<Set<string>>(new Set());
   const batchKeysRef = useRef<string[]>([]);
   const runningRef = useRef<boolean>(false);
   const autoStartRef = useRef<boolean>(autoStart);
   const settingsRef = useRef<Settings>(settings);
   const pendingAutoRunRef = useRef<{ keys: string[]; layout: LayoutMode | null } | null>(null);
+  const scanLifecycleRef = useRef<ScanLifecycleManager>(new ScanLifecycleManager());
   const openBurstBufferRef = useRef<OpenPathsPayload[]>([]);
   const openBurstTimerRef = useRef<number | null>(null);
+  const liveRef = useRef<LiveCounts>({ ...EMPTY_COUNTS });
+  const logsRef = useRef<string[]>([]);
+
+  const progressCoalescerRef = useRef<EventCoalescer<Partial<Task>> | null>(null);
+  const activityCoalescerRef = useRef<EventCoalescer<string> | null>(null);
+  const logCoalescerRef = useRef<EventCoalescer<string[]> | null>(null);
+  const liveCoalescerRef = useRef<EventCoalescer<LiveCounts> | null>(null);
+
+  const bumpList = useCallback(() => {
+    setListVersion((v) => v + 1);
+  }, []);
+
+  if (!progressCoalescerRef.current) {
+    progressCoalescerRef.current = new EventCoalescer<Partial<Task>>(
+      UI_FLUSH_MS,
+      (batch) => {
+        const idx = taskIndexRef.current;
+        let changed = false;
+        for (const [key, patch] of batch) {
+          if (idx.patchByKey(key, patch, (cur) => cur.phase !== "done")) {
+            changed = true;
+          }
+        }
+        if (changed) setListVersion((v) => v + 1);
+      },
+      (prev, next) => ({ ...prev, ...next }),
+    );
+  }
+  if (!activityCoalescerRef.current) {
+    activityCoalescerRef.current = new EventCoalescer<string>(UI_FLUSH_MS, (batch) => {
+      const latest = batch.get("activity");
+      if (latest !== undefined) setActivity(latest);
+    });
+  }
+  if (!logCoalescerRef.current) {
+    logCoalescerRef.current = new EventCoalescer<string[]>(
+      UI_FLUSH_MS,
+      (batch) => {
+        const lines = batch.get("lines");
+        if (!lines || lines.length === 0) return;
+        const next = logsRef.current.concat(lines);
+        const capped = next.length > 2000 ? next.slice(next.length - 2000) : next;
+        logsRef.current = capped;
+        setLogs(capped);
+      },
+      (prev, next) => prev.concat(next),
+    );
+  }
+  if (!liveCoalescerRef.current) {
+    liveCoalescerRef.current = new EventCoalescer<LiveCounts>(UI_FLUSH_MS, (batch) => {
+      const latest = batch.get("live");
+      if (latest) setLive(latest);
+    });
+  }
+
+  const flushCoalesced = useCallback(() => {
+    progressCoalescerRef.current?.flushNow();
+    activityCoalescerRef.current?.flushNow();
+    liveCoalescerRef.current?.flushNow();
+  }, []);
 
   useEffect(() => {
-    tasksRef.current = tasks;
-  }, [tasks]);
+    return () => {
+      progressCoalescerRef.current?.dispose();
+      activityCoalescerRef.current?.dispose();
+      logCoalescerRef.current?.dispose();
+      liveCoalescerRef.current?.dispose();
+    };
+  }, []);
 
   useEffect(() => {
     runningRef.current = running;
@@ -165,73 +281,74 @@ export default function App() {
   // them on disk.
   const pushLog = useCallback((line: string, persist = true) => {
     const stamp = new Date().toLocaleTimeString("zh-CN", { hour12: false });
-    setLogs((prev) => {
-      const next = prev.concat("[" + stamp + "] " + line);
-      return next.length > 2000 ? next.slice(next.length - 2000) : next;
-    });
+    const entry = "[" + stamp + "] " + line;
+    logCoalescerRef.current?.enqueue("lines", [entry]);
     if (persist) void invoke("append_log", { line }).catch(() => {});
   }, []);
 
-  const patchByKey = useCallback((key: string, patch: Partial<Task>) => {
-    setTasks((prev) => {
-      const idx = prev.findIndex((t) => t.key === key);
-      if (idx < 0) {
-        const created: Task = {
-          key,
-          path: key,
-          name: basename(key),
-          size: null,
-          phase: "queued",
-          ...patch,
-        };
-        return prev.concat(created);
+  const patchByKey = useCallback(
+    (key: string, patch: Partial<Task>, guard?: (current: Task) => boolean) => {
+      if (taskIndexRef.current.patchByKey(key, patch, guard)) {
+        bumpList();
       }
-      const next = prev.slice();
-      next[idx] = { ...next[idx], ...patch };
-      return next;
-    });
-  }, []);
-
-  const patchById = useCallback(
-    (id: number, patch: Partial<Task>) => {
-      const key = idKey.current.get(id);
-      if (key) patchByKey(key, patch);
     },
-    [patchByKey],
+    [bumpList],
   );
 
   const addPaths = useCallback(
-    (paths: string[]): { added: number; requeued: number; activeKeys: string[] } => {
-      const unique = Array.from(new Set(paths.map((p) => p.trim()).filter((p) => p.length > 0)));
-      if (unique.length === 0) return { added: 0, requeued: 0, activeKeys: [] };
-      const known = new Map(tasksRef.current.map((t) => [t.key, t]));
-      let added = 0;
-      let requeued = 0;
-      const toAdd: Task[] = [];
-      const toRequeue = new Set<string>();
-      const activeKeys: string[] = [];
-      for (const path of unique) {
-        const current = known.get(path);
-        if (!current) {
-          toAdd.push({ key: path, path, name: basename(path), size: null, phase: "queued" });
-          added += 1;
-          activeKeys.push(path);
-        } else if (current.phase === "done") {
-          toRequeue.add(path);
-          requeued += 1;
-          activeKeys.push(path);
-        }
+    (
+      entries: Array<{ path: string; size?: number | null }>,
+    ): { added: number; requeued: number; activeKeys: string[] } => {
+      const result = taskIndexRef.current.addBatch(entries);
+      if (result.added > 0 || result.requeued > 0) {
+        bumpList();
       }
-      if (toAdd.length === 0 && toRequeue.size === 0) {
-        return { added, requeued, activeKeys: [] };
+      return result;
+    },
+    [bumpList],
+  );
+
+  const cancelActiveScan = useCallback(() => {
+    void invoke("cancel_scan", { scanId: null }).catch(() => {});
+  }, []);
+
+  const loadHistory = useCallback(async () => {
+    try {
+      const list = await invoke<HistoryRecord[]>("list_history");
+      setHistoryRecords(Array.isArray(list) ? list : []);
+    } catch {
+      /* ignore outside Tauri */
+    }
+  }, []);
+
+  const removeHistoryItem = useCallback(
+    async (id: string) => {
+      try {
+        await invoke("remove_history_item", { id });
+        await loadHistory();
+      } catch (err) {
+        setToast("删除历史失败: " + errText(err));
       }
-      setTasks((prev) => {
-        const existing = new Set(prev.map((t) => t.key));
-        const next = prev.map((t) => (toRequeue.has(t.key) ? { ...t, ...REQUEUE } : t));
-        const adds = toAdd.filter((t) => !existing.has(t.key));
-        return adds.length > 0 ? next.concat(adds) : next;
+    },
+    [loadHistory],
+  );
+
+  const clearAllHistory = useCallback(async () => {
+    try {
+      const removed = await invoke<number>("clear_history");
+      setHistoryRecords([]);
+      setToast(removed > 0 ? `已清空 ${removed} 条历史记录` : "历史记录已为空");
+    } catch (err) {
+      setToast("清空历史失败: " + errText(err));
+    }
+  }, []);
+
+  const handleResolveConflict = useCallback(
+    (conflictId: number, action: "overwrite" | "skip" | "rename" | "cancel", applyToBatch: boolean) => {
+      setConflictPrompt((cur) => (cur && cur.id === conflictId ? null : cur));
+      void invoke("resolve_conflict", { conflictId, action, applyToBatch }).catch((err) => {
+        setToast("处理冲突失败: " + errText(err));
       });
-      return { added, requeued, activeKeys };
     },
     [],
   );
@@ -409,8 +526,17 @@ export default function App() {
         ? Boolean(options.rememberPasswordOverride)
         : rememberPassword;
 
+      progressCoalescerRef.current?.dispose();
+      activityCoalescerRef.current?.dispose();
+      liveCoalescerRef.current?.dispose();
       runningRef.current = true;
+      liveRef.current = { ...EMPTY_COUNTS };
+      resumeOriginKeyRef.current = null;
+      throughputRef.current.reset();
+      setThroughputText("估算中…");
+      setConflictPrompt(null);
       setSummary(null);
+      setSettledBatch(null);
       setLive({ ...EMPTY_COUNTS });
       setBatchKeys(files);
       batchKeysRef.current = files;
@@ -418,8 +544,11 @@ export default function App() {
       setActivity("");
       setRunning(true);
       setPaused(false);
-      idKey.current.clear();
-      setTasks((prev) => prev.map((t) => (files.includes(t.key) ? { ...t, ...REQUEUE } : t)));
+      taskIndexRef.current.clearIds();
+      historySkippedKeysRef.current.clear();
+      if (taskIndexRef.current.requeueKeys(new Set(files)) > 0) {
+        bumpList();
+      }
       const req: StartRequest = {
         files,
         password: submittedPw,
@@ -448,13 +577,74 @@ export default function App() {
         setToast("启动失败: " + text);
       }
     },
-    [password, rememberPassword, pushLog, loadPasswords],
+    [password, rememberPassword, pushLog, loadPasswords, bumpList],
   );
 
   const startPathsRef = useRef(startPaths);
   useEffect(() => {
     startPathsRef.current = startPaths;
   }, [startPaths]);
+
+  const finalizeAdded = useCallback(
+    (
+      result: { added: number; requeued: number; activeKeys: string[] },
+      source: string,
+      shouldAutoStart: boolean,
+      layoutOverride: LayoutMode | null,
+      options?: { emptyMessage?: string; cancelled?: boolean; totalFound?: number },
+    ) => {
+      if (result.added === 0 && result.requeued === 0) {
+        if (options?.cancelled) {
+          setToast("已取消扫描");
+          pushLog(source + "：已取消扫描（已发现 " + (options.totalFound ?? 0) + " 项）");
+        } else if (options?.emptyMessage) {
+          setToast(options.emptyMessage);
+          pushLog(source + "：展开后为空");
+        } else {
+          setToast("没有新增文件（均已在队列中）");
+        }
+        return;
+      }
+      setDrawer(null);
+      if (shouldAutoStart && runningRef.current && result.activeKeys.length > 0) {
+        const prev = pendingAutoRunRef.current;
+        const mergedKeys = Array.from(
+          new Set([...(prev?.keys ?? []), ...result.activeKeys]),
+        );
+        pendingAutoRunRef.current = {
+          keys: mergedKeys,
+          layout: layoutOverride ?? prev?.layout ?? null,
+        };
+        setToast(
+          "已追加 " +
+            result.activeKeys.length +
+            " 个文件到队列，当前批次完成后将自动开始",
+        );
+      } else {
+        setToast(
+          "已加入 " +
+            result.added +
+            " 个文件" +
+            (result.requeued > 0 ? "，重新排队 " + result.requeued + " 个" : ""),
+        );
+      }
+      pushLog(
+        source +
+          "：新增 " +
+          result.added +
+          " 个" +
+          (result.requeued > 0 ? "，重新排队 " + result.requeued + " 个" : "") +
+          (layoutOverride ? "（布局：" + layoutOverride + "）" : ""),
+      );
+      if (!options?.cancelled && shouldAutoStart && !runningRef.current && result.activeKeys.length > 0) {
+        void startPathsRef.current(
+          result.activeKeys,
+          layoutOverride ? { settingsOverride: { layout: layoutOverride } } : undefined,
+        );
+      }
+    },
+    [pushLog],
+  );
 
   const addRaw = useCallback(
     async (
@@ -463,6 +653,25 @@ export default function App() {
       options?: { forceAutoStart?: boolean; layoutOverride?: LayoutMode | null },
     ) => {
       if (raw.length === 0) return;
+      const shouldAutoStart = Boolean(options?.forceAutoStart || autoStartRef.current);
+      const layoutOverride = options?.layoutOverride ?? null;
+      try {
+        const scanId = await invoke<number>("start_scan_paths", {
+          paths: raw,
+          source,
+          autoStart: shouldAutoStart,
+          layout: layoutOverride,
+        });
+        const reg = scanLifecycleRef.current.registerFromInvoke(scanId, {
+          source,
+          autoStart: shouldAutoStart,
+          layout: layoutOverride,
+        });
+        setScanState(reg.banner);
+        return;
+      } catch {
+        // Fallback for older backend / mock environments without start_scan_paths.
+      }
       try {
         const expanded = asPathList(await invoke<unknown>("expand_paths", { paths: raw }));
         if (expanded.length === 0) {
@@ -470,58 +679,15 @@ export default function App() {
           pushLog(source + "：展开后为空（原始 " + raw.length + " 个路径）");
           return;
         }
-        const result = addPaths(expanded);
-        if (result.added === 0 && result.requeued === 0) {
-          setToast("没有新增文件（均已在队列中）");
-          return;
-        }
-        setDrawer(null);
-        const shouldAutoStart = Boolean(options?.forceAutoStart || autoStartRef.current);
-        const layoutOverride = options?.layoutOverride ?? null;
-
-        if (shouldAutoStart && runningRef.current && result.activeKeys.length > 0) {
-          const prev = pendingAutoRunRef.current;
-          const mergedKeys = Array.from(
-            new Set([...(prev?.keys ?? []), ...result.activeKeys]),
-          );
-          pendingAutoRunRef.current = {
-            keys: mergedKeys,
-            layout: layoutOverride ?? prev?.layout ?? null,
-          };
-          setToast(
-            "已追加 " +
-              result.activeKeys.length +
-              " 个文件到队列，当前批次完成后将自动开始",
-          );
-        } else {
-          setToast(
-            "已加入 " +
-              result.added +
-              " 个文件" +
-              (result.requeued > 0 ? "，重新排队 " + result.requeued + " 个" : ""),
-          );
-        }
-        pushLog(
-          source +
-            "：新增 " +
-            result.added +
-            " 个" +
-            (result.requeued > 0 ? "，重新排队 " + result.requeued + " 个" : "") +
-            (layoutOverride ? "（布局：" + layoutOverride + "）" : ""),
-        );
-        if (shouldAutoStart && !runningRef.current && result.activeKeys.length > 0) {
-          void startPathsRef.current(
-            result.activeKeys,
-            layoutOverride ? { settingsOverride: { layout: layoutOverride } } : undefined,
-          );
-        }
+        const result = addPaths(expanded.map((path) => ({ path })));
+        finalizeAdded(result, source, shouldAutoStart, layoutOverride);
       } catch (error) {
         const text = errText(error);
         pushLog("展开路径失败: " + text);
         setToast("展开路径失败: " + text);
       }
     },
-    [addPaths, pushLog],
+    [addPaths, finalizeAdded, pushLog],
   );
 
   const enqueueIncomingOpen = useCallback(
@@ -545,26 +711,20 @@ export default function App() {
     [addRaw],
   );
 
-  const queuedTasks = useMemo(() => tasks.filter((t) => t.phase === "queued"), [tasks]);
-  const retryableTasks = useMemo(
-    () =>
-      tasks.filter(
-        (t) => t.phase === "done" && (t.status === "failed" || t.status === "needs_password"),
-      ),
-    [tasks],
-  );
-
   const start = useCallback(() => {
-    if (queuedTasks.length === 0) {
+    const queuedKeys = taskIndexRef.current.getStats().queuedKeys;
+    if (queuedKeys.length === 0) {
       setToast("没有待处理的文件");
       return;
     }
-    void startPaths(queuedTasks.map((t) => t.path));
-  }, [queuedTasks, startPaths]);
+    void startPaths(queuedKeys);
+  }, [startPaths]);
 
   const pauseBatch = useCallback(async () => {
     try {
       await invoke("pause_batch");
+      throughputRef.current.setPaused(true);
+      setThroughputText(formatThroughputSummary(throughputRef.current.snapshot()));
       setPaused(true);
       pushLog("已请求暂停（当前任务完成后暂停）");
     } catch (error) {
@@ -575,6 +735,8 @@ export default function App() {
   const resumeBatch = useCallback(async () => {
     try {
       await invoke("resume_batch");
+      throughputRef.current.setPaused(false);
+      setThroughputText(formatThroughputSummary(throughputRef.current.snapshot()));
       setPaused(false);
       pushLog("已继续批次");
     } catch (error) {
@@ -583,6 +745,7 @@ export default function App() {
   }, [pushLog]);
 
   const cancelBatch = useCallback(async () => {
+    setConflictPrompt(null);
     try {
       await invoke("cancel_batch");
       setPaused(false);
@@ -619,6 +782,11 @@ export default function App() {
 
   const reextractOne = useCallback(
     (path: string) => {
+      const existing = taskIndexRef.current.get(path);
+      const rid = existing?.nestedPending?.resumeId;
+      if (rid) {
+        void invoke("release_pending_resumes", { resumeIds: [rid] }).catch(() => {});
+      }
       retryOne(path, { skipProcessed: false });
     },
     [retryOne],
@@ -629,31 +797,156 @@ export default function App() {
       setToast("当前批次仍在运行");
       return;
     }
-    if (retryableTasks.length === 0) {
+    const retryableKeys = taskIndexRef.current.getStats().retryableKeys;
+    if (retryableKeys.length === 0) {
       setToast("没有失败或需密码的条目");
       return;
     }
-    void startPaths(retryableTasks.map((t) => t.path));
-  }, [retryableTasks, startPaths]);
+    void startPaths(retryableKeys);
+  }, [startPaths]);
 
-  const removeTask = useCallback((key: string) => {
-    if (pendingAutoRunRef.current) {
-      pendingAutoRunRef.current = {
-        ...pendingAutoRunRef.current,
-        keys: pendingAutoRunRef.current.keys.filter((k) => k !== key),
-      };
-      if (pendingAutoRunRef.current.keys.length === 0) {
-        pendingAutoRunRef.current = null;
+  const removeTask = useCallback(
+    (key: string) => {
+      flushCoalesced();
+      if (pendingAutoRunRef.current) {
+        pendingAutoRunRef.current = {
+          ...pendingAutoRunRef.current,
+          keys: pendingAutoRunRef.current.keys.filter((k) => k !== key),
+        };
+        if (pendingAutoRunRef.current.keys.length === 0) {
+          pendingAutoRunRef.current = null;
+        }
       }
-    }
-    setTasks((prev) => prev.filter((t) => t.key !== key));
-  }, []);
+      const removedTask = taskIndexRef.current.get(key);
+      const rid = removedTask?.nestedPending?.resumeId;
+      if (taskIndexRef.current.removeKey(key)) {
+        if (rid) {
+          void invoke("release_pending_resumes", { resumeIds: [rid] }).catch(() => {});
+        }
+        bumpList();
+      }
+    },
+    [bumpList, flushCoalesced],
+  );
 
-  const toggleWarnings = useCallback((key: string) => {
-    setTasks((prev) =>
-      prev.map((t) => (t.key === key ? { ...t, warningsOpen: !t.warningsOpen } : t)),
-    );
-  }, []);
+  const toggleWarnings = useCallback(
+    (key: string) => {
+      const current = taskIndexRef.current.get(key);
+      if (!current) return;
+      patchByKey(key, { warningsOpen: !current.warningsOpen });
+    },
+    [patchByKey],
+  );
+
+  const toggleVolumes = useCallback(
+    (key: string) => {
+      const current = taskIndexRef.current.get(key);
+      if (!current) return;
+      patchByKey(key, { volumesOpen: !current.volumesOpen });
+    },
+    [patchByKey],
+  );
+
+  const resumeNested = useCallback(
+    async (task: Task, inlinePassword?: string | null, remember = false) => {
+      const pending = task.nestedPending;
+      if (!pending) return;
+      if (runningRef.current) {
+        setToast("已有批次正在运行");
+        return;
+      }
+      if (!pending.resumeId) {
+        setToast("缺少可信的中间文件记录，请点击「重新开始」从原始压缩包重新解压");
+        return;
+      }
+      try {
+        const check = await invoke<NestedResumeCheckDto>("check_nested_resume", {
+          resumeId: pending.resumeId,
+        });
+        if (!check.valid) {
+          if (check.failureKind === "missing_volume") {
+            const nextReason =
+              check.reason ??
+              (check.split?.missingHint
+                ? `内层分卷尚未齐备：${check.split.missingHint}`
+                : pending.reason);
+            patchByKey(task.key, {
+              nestedPending: {
+                ...pending,
+                reason: nextReason,
+                missingHint: check.split?.missingHint ?? pending.missingHint ?? null,
+              },
+            });
+            setToast(nextReason);
+          } else {
+            const reason =
+              check.reason ?? "中间内层文件已失效，请点击「重新开始」从原始压缩包重新解压";
+            patchByKey(task.key, {
+              nestedPending: null,
+              reason,
+            });
+            setToast(reason);
+          }
+          return;
+        }
+      } catch (err) {
+        setToast("检查中间文件失败: " + errText(err));
+        return;
+      }
+
+      progressCoalescerRef.current?.dispose();
+      activityCoalescerRef.current?.dispose();
+      liveCoalescerRef.current?.dispose();
+      runningRef.current = true;
+      resumeOriginKeyRef.current = task.key;
+      throughputRef.current.reset();
+      setThroughputText("估算中…");
+      setConflictPrompt(null);
+      setSummary(null);
+      setSettledBatch(null);
+      setLive({ ...EMPTY_COUNTS });
+      liveRef.current = { ...EMPTY_COUNTS };
+      setBatchKeys([task.key]);
+      batchKeysRef.current = [task.key];
+      setSkipNotice(null);
+      setActivity(`继续解压内层：${basename(pending.resumeEntry)}`);
+      setRunning(true);
+      setPaused(false);
+      taskIndexRef.current.clearIds();
+      patchByKey(task.key, {
+        phase: "running",
+        stage: "nested",
+        stageDetail: `续接第 ${pending.depth} 层`,
+        percent: 0,
+        line: null,
+        warningsOpen: false,
+      });
+
+      try {
+        await invoke("resume_nested", {
+          req: {
+            resumeId: pending.resumeId,
+            password: inlinePassword && inlinePassword.length > 0 ? inlinePassword : null,
+            rememberPassword: remember,
+            settings: settingsRef.current,
+          },
+        });
+        if (remember && inlinePassword && inlinePassword.length > 0) {
+          await loadPasswords();
+        }
+      } catch (error) {
+        runningRef.current = false;
+        resumeOriginKeyRef.current = null;
+        setRunning(false);
+        setPaused(false);
+        setActivity("");
+        setThroughputText("");
+        patchByKey(task.key, { phase: "done" });
+        setToast("续接解压失败: " + errText(error));
+      }
+    },
+    [loadPasswords, patchByKey],
+  );
 
   const reveal = useCallback(async (path: string | null | undefined) => {
     if (!path) return;
@@ -697,25 +990,42 @@ export default function App() {
   );
 
   const clearList = useCallback(async () => {
-    if (tasks.length === 0) return;
-    if (running || tasks.some((t) => t.phase === "done")) {
+    const idx = taskIndexRef.current;
+    if (idx.size === 0 && scanLifecycleRef.current.activeCount === 0) return;
+    if (running || idx.getStats().done > 0) {
       const ok = await confirmDialog("清空任务列表？已写入磁盘的文件不受影响。", {
         title: "清空列表",
         kind: "warning",
       });
       if (!ok) return;
     }
-    idKey.current.clear();
+    cancelActiveScan();
+    scanLifecycleRef.current.clear();
+    setScanState(null);
+    progressCoalescerRef.current?.dispose();
+    activityCoalescerRef.current?.dispose();
+    liveCoalescerRef.current?.dispose();
+    const pendingIds: string[] = [];
+    for (const k of idx.keys()) {
+      const rid = idx.get(k)?.nestedPending?.resumeId;
+      if (rid) pendingIds.push(rid);
+    }
+    if (pendingIds.length > 0) {
+      void invoke("release_pending_resumes", { resumeIds: pendingIds }).catch(() => {});
+    }
     pendingAutoRunRef.current = null;
-    setTasks([]);
+    idx.clear();
+    liveRef.current = { ...EMPTY_COUNTS };
+    bumpList();
     setSummary(null);
+    setSettledBatch(null);
     setLive({ ...EMPTY_COUNTS });
     setBatchKeys([]);
     batchKeysRef.current = [];
     setSkipNotice(null);
     setActivity("");
     pushLog("已清空任务列表");
-  }, [tasks, running, pushLog]);
+  }, [bumpList, cancelActiveScan, running, pushLog]);
 
   const cleanupStaging = useCallback(
     async (outputRoot: string | null) => {
@@ -749,13 +1059,14 @@ export default function App() {
   }, [pushLog]);
 
   const copyLogs = useCallback(async () => {
+    logCoalescerRef.current?.flushNow();
     try {
-      await navigator.clipboard.writeText(logs.join("\n"));
+      await navigator.clipboard.writeText(logsRef.current.join("\n"));
       setToast("日志已复制到剪贴板");
     } catch (error) {
       setToast("复制失败: " + errText(error));
     }
-  }, [logs]);
+  }, []);
 
   const revealLogDir = useCallback(async () => {
     let dir: string | null = null;
@@ -896,6 +1207,12 @@ export default function App() {
         pushLog("读取密码库失败: " + errText(error));
       }
       try {
+        const hist = await invoke<HistoryRecord[]>("list_history");
+        if (!disposed && Array.isArray(hist)) setHistoryRecords(hist);
+      } catch {
+        /* ignore outside tauri */
+      }
+      try {
         const path = await invoke<string>("get_config_path");
         if (!disposed) setConfigPath(path);
       } catch {
@@ -909,7 +1226,14 @@ export default function App() {
             setRunning(true);
             setPaused(state.paused);
           }
-          if (state.summary) setSummary(state.summary);
+          if (state.summary) {
+            setSummary(state.summary);
+            setSettledBatch(
+              state.summary.total > 0
+                ? { total: state.summary.total, settled: state.summary.total, summary: state.summary }
+                : null,
+            );
+          }
         }
       } catch {
         /* ignore */
@@ -999,27 +1323,176 @@ export default function App() {
     const unsubs: Array<() => void> = [];
 
     (async () => {
+      const unlistenScan = await listen<ScanBatchPayload>("anyzip://scan", (event) => {
+        const payload = event.payload;
+        if (!payload) return;
+        const step = scanLifecycleRef.current.applyEvent({
+          scanId: payload.scanId,
+          source: payload.source,
+          autoStart: payload.autoStart,
+          layout: payload.layout ?? null,
+          totalFound: payload.totalFound,
+          done: payload.done,
+        });
+        if (step.ignored || !step.entry) return;
+        const meta = step.entry;
+        if (payload.entries.length > 0) {
+          const batchRes = addPaths(payload.entries);
+          meta.added += batchRes.added;
+          meta.requeued += batchRes.requeued;
+          if (batchRes.activeKeys.length > 0) {
+            meta.activeKeys.push(...batchRes.activeKeys);
+          }
+          if (!meta.closedDrawer && (batchRes.added > 0 || batchRes.requeued > 0)) {
+            meta.closedDrawer = true;
+            setDrawer(null);
+          }
+        }
+        setScanState(step.banner);
+        if (step.completedNow) {
+          finalizeAdded(
+            {
+              added: meta.added,
+              requeued: meta.requeued,
+              activeKeys: meta.activeKeys,
+            },
+            meta.source,
+            meta.autoStart,
+            meta.layout,
+            {
+              emptyMessage:
+                payload.totalFound === 0
+                  ? "没有可加入的文件（路径不存在或已被输出根目录排除）"
+                  : undefined,
+              cancelled: payload.cancelled,
+              totalFound: payload.totalFound,
+            },
+          );
+        }
+      });
+      if (disposed) {
+        unlistenScan();
+        return;
+      }
+      unsubs.push(unlistenScan);
+
+      const unlistenHistory = await listen("anyzip://history-updated", () => {
+        if (!disposed) void loadHistory();
+      });
+      if (disposed) {
+        unlistenHistory();
+        return;
+      }
+      unsubs.push(unlistenHistory);
+
+      const unlistenConflict = await listen<ConflictPromptDto>("anyzip://conflict-prompt", (event) => {
+        if (!disposed && event.payload) {
+          progressCoalescerRef.current?.flushNow();
+          setConflictPrompt(event.payload);
+        }
+      });
+      if (disposed) {
+        unlistenConflict();
+        return;
+      }
+      unsubs.push(unlistenConflict);
+
+      const unlistenConflictCleared = await listen<ConflictClearedPayload>(
+        "anyzip://conflict-cleared",
+        (event) => {
+          const payload = event.payload;
+          if (disposed || !payload || payload.window !== "main") return;
+          setConflictPrompt((cur) => {
+            if (!cur) return null;
+            if (payload.conflictId == null || cur.id === payload.conflictId) {
+              return null;
+            }
+            return cur;
+          });
+        },
+      );
+      if (disposed) {
+        unlistenConflictCleared();
+        return;
+      }
+      unsubs.push(unlistenConflictCleared);
+
       const unlistenEvent = await listen<TaskEvent>("anyzip://event", (event) => {
         const ev = event.payload;
         // Backend events are already persisted by run_batch_thread; only show
         // them in the UI log.
         const logEvent = (line: string) => pushLog(line, false);
+        const idx = taskIndexRef.current;
         switch (ev.type) {
           case "task_queued": {
-            idKey.current.set(ev.id, ev.path);
-            patchByKey(ev.path, { id: ev.id, size: ev.size, phase: "queued" });
+            const originKey = resumeOriginKeyRef.current;
+            const mappedKey = originKey ?? (ev.split ? idx.syncSplitGroup(ev.path, ev.split) : ev.path);
+            if (!originKey && mappedKey !== ev.path && batchKeysRef.current.includes(ev.path)) {
+              const updated = Array.from(
+                new Set(batchKeysRef.current.map((k) => (k === ev.path ? mappedKey : k))),
+              );
+              batchKeysRef.current = updated;
+              setBatchKeys(updated);
+            }
+            idx.setIdMapping(ev.id, mappedKey);
+            throughputRef.current.registerTask(mappedKey, null);
+            if (!originKey) {
+              const existing = idx.get(mappedKey);
+              if (!existing) {
+                progressCoalescerRef.current?.enqueue(mappedKey, {
+                  id: ev.id,
+                  name: ev.split ? ev.split.displayName : basename(ev.path),
+                  size: ev.split ? ev.split.totalBytes : ev.size,
+                  splitGroup: ev.split ?? null,
+                  phase: "queued",
+                });
+              } else {
+                const keptSplit = ev.split ?? existing.splitGroup ?? null;
+                idx.patchByKey(mappedKey, {
+                  id: ev.id,
+                  name: keptSplit ? keptSplit.displayName : basename(ev.path),
+                  size: keptSplit ? keptSplit.totalBytes : ev.size,
+                  splitGroup: keptSplit,
+                  phase: "queued",
+                });
+              }
+            }
             break;
           }
           case "task_stage": {
-            patchById(ev.id, { stage: ev.stage, stageDetail: ev.detail ?? null, phase: "running" });
-            const key = idKey.current.get(ev.id);
+            const key = idx.keyForId(ev.id);
+            if (key && ev.stage === "nested") {
+              throughputRef.current.onNestedLayer(key);
+            }
+            if (key) {
+              const cur = idx.get(key);
+              if (cur && cur.phase !== "done") {
+                progressCoalescerRef.current?.enqueue(key, {
+                  stage: ev.stage,
+                  stageDetail: ev.detail ?? null,
+                  phase: "running",
+                });
+              }
+            }
             const detail = ev.detail ? " · " + ev.detail : "";
-            setActivity((key ? basename(key) + " · " : "") + stageLabel(ev.stage) + detail);
+            activityCoalescerRef.current?.enqueue(
+              "activity",
+              (key ? basename(key) + " · " : "") + stageLabel(ev.stage) + detail,
+            );
             break;
           }
           case "task_detected": {
-            patchById(ev.id, { detection: ev.detection, size: ev.detection.size });
-            const key = idKey.current.get(ev.id);
+            const key = idx.keyForId(ev.id);
+            if (key) {
+              if (ev.detection.total_uncompressed > 0) {
+                throughputRef.current.setTaskTotal(key, ev.detection.total_uncompressed);
+              }
+              const cur = idx.get(key);
+              idx.patchByKey(key, {
+                detection: ev.detection,
+                size: cur?.splitGroup ? cur.splitGroup.totalBytes : ev.detection.size,
+              });
+            }
             logEvent(
               "识别 " +
                 (key ? basename(key) : "#" + ev.id) +
@@ -1034,10 +1507,25 @@ export default function App() {
             break;
           }
           case "task_progress": {
-            patchById(ev.id, { percent: ev.percent, line: ev.line ?? null, phase: "running" });
+            const key = idx.keyForId(ev.id);
+            if (key) {
+              throughputRef.current.updateProgress(key, ev.processed_bytes, ev.total_bytes);
+              const cur = idx.get(key);
+              if (cur && cur.phase !== "done") {
+                progressCoalescerRef.current?.enqueue(key, {
+                  percent: ev.percent,
+                  line: ev.line ?? null,
+                  processedBytes: ev.processed_bytes ?? null,
+                  totalBytes: ev.total_bytes ?? null,
+                  phase: "running",
+                });
+              }
+            }
             if (ev.line) {
-              const key = idKey.current.get(ev.id);
-              setActivity((key ? basename(key) + " · " : "") + ev.line);
+              activityCoalescerRef.current?.enqueue(
+                "activity",
+                (key ? basename(key) + " · " : "") + ev.line,
+              );
             }
             break;
           }
@@ -1057,38 +1545,50 @@ export default function App() {
           }
           case "task_password_missing": {
             logEvent("#" + ev.id + " 没有可用密码（已尝试 " + ev.tried + " 个）");
+            logCoalescerRef.current?.flushNow();
             break;
           }
           case "task_finished": {
             const outcome = ev.outcome;
-            setLive((prev) => {
-              const next: LiveCounts = {
-                ...prev,
-                total: prev.total + 1,
-                bytes: prev.bytes + (outcome.bytes || 0),
-              };
-              switch (outcome.status) {
-                case "success":
-                  next.success += 1;
-                  break;
-                case "skipped":
-                  next.skipped += 1;
-                  break;
-                case "needs_password":
-                  next.needs_password += 1;
-                  break;
-                case "failed":
-                  next.failed += 1;
-                  break;
-                case "cancelled":
-                  next.cancelled += 1;
-                  break;
-                default:
-                  next.failed += 1;
-                  break;
-              }
-              return next;
-            });
+            // Flush pending progress patches first, then apply final state immediately (0 ms lag).
+            progressCoalescerRef.current?.flushNow();
+            const prev = liveRef.current;
+            const next: LiveCounts = {
+              ...prev,
+              total: prev.total + 1,
+              bytes: prev.bytes + (outcome.bytes || 0),
+            };
+            switch (outcome.status) {
+              case "success":
+                next.success += 1;
+                break;
+              case "partial_success":
+                next.partial_success += 1;
+                break;
+              case "skipped":
+                next.skipped += 1;
+                break;
+              case "needs_password":
+                next.needs_password += 1;
+                break;
+              case "failed":
+                next.failed += 1;
+                break;
+              case "cancelled":
+                next.cancelled += 1;
+                break;
+              default:
+                next.failed += 1;
+                break;
+            }
+            liveRef.current = next;
+            setLive(next);
+
+            if (outcome.status === "skipped" && isHistorySkipReason(outcome.reason)) {
+              historySkippedKeysRef.current.add(outcome.path);
+            }
+            const finishKey = idx.keyForId(ev.id) ?? outcome.path;
+            throughputRef.current.finishTask(finishKey, outcome.bytes);
             const patch: Partial<Task> = {
               phase: "done",
               status: outcome.status,
@@ -1098,6 +1598,11 @@ export default function App() {
               warningsOpen: false,
               files: outcome.files,
               bytes: outcome.bytes,
+              skipped_files: outcome.skipped_files ?? 0,
+              renamed_items: outcome.renamed_items ?? 0,
+              outputs: outcome.outputs ?? [],
+              integrity_issues: Boolean(outcome.integrity_issues),
+              nestedPending: outcome.nested_pending ?? null,
               elapsed_ms: outcome.elapsed_ms,
               password_source: outcome.password_source ?? null,
               percent: finishedPercent(outcome.status),
@@ -1105,7 +1610,7 @@ export default function App() {
               ...FINISHED_TASK_RESET,
             };
             if (outcome.detection) patch.detection = outcome.detection;
-            patchById(ev.id, patch);
+            idx.patchById(ev.id, patch);
             const related = outcome.related_paths ?? [];
             if (related.length > 0) {
               const mergedReason = "已并入 " + basename(outcome.path) + "（分卷）";
@@ -1116,14 +1621,18 @@ export default function App() {
                 reason: mergedReason,
                 ...FINISHED_TASK_RESET,
               };
-              const knownKeys = new Set(tasksRef.current.map((t) => t.key));
               for (const rel of related) {
                 if (!rel || rel === outcome.path) continue;
-                if (!knownKeys.has(rel)) continue;
-                patchByKey(rel, relatedPatch);
+                if (!idx.get(rel)) continue;
+                idx.patchByKey(rel, relatedPatch);
               }
             }
-            if (outcome.status === "failed" || outcome.status === "needs_password") {
+            bumpList();
+            if (
+              outcome.status === "failed" ||
+              outcome.status === "needs_password" ||
+              outcome.status === "partial_success"
+            ) {
               logEvent(
                 basename(outcome.path) +
                   " " +
@@ -1131,6 +1640,7 @@ export default function App() {
                   "：" +
                   (outcome.reason ?? "无详情"),
               );
+              logCoalescerRef.current?.flushNow();
             }
             break;
           }
@@ -1148,37 +1658,41 @@ export default function App() {
 
       const unlistenDone = await listen<Summary>("anyzip://done", (event) => {
         const done = event.payload;
+        flushCoalesced();
+        const idx = taskIndexRef.current;
         const batch = batchKeysRef.current;
         const settleKeys =
           batch.length > 0
             ? batch
-            : tasksRef.current
-                .filter((t) => t.phase === "queued" || t.phase === "running")
-                .map((t) => t.key);
+            : idx.getFilteredKeys("queued").concat(idx.getFilteredKeys("running"));
         runningRef.current = false;
+        resumeOriginKeyRef.current = null;
+        setConflictPrompt(null);
         setSummary(done);
+        setSettledBatch(done.total > 0 ? { total: done.total, settled: done.total, summary: done } : null);
         setRunning(false);
         setPaused(false);
         setActivity("");
+        setThroughputText("");
         const normalDone = done.cancelled === 0 && done.failed === 0;
         if (normalDone && settleKeys.length > 0) {
-          const keys = new Set(settleKeys);
-          setTasks((prev) =>
-            prev.map((t): Task => {
-              if (!keys.has(t.key) || (t.phase !== "queued" && t.phase !== "running")) return t;
-              return {
-                ...t,
-                phase: "done",
-                status: "skipped",
-                percent: 100,
-                reason: "未处理：同一分卷任务已由首卷处理",
-              };
-            }),
-          );
+          if (
+            idx.settleRemaining(new Set(settleKeys), {
+              phase: "done",
+              status: "skipped",
+              percent: 100,
+              reason: "未处理：同一分卷任务已由首卷处理",
+              ...FINISHED_TASK_RESET,
+            }) > 0
+          ) {
+            bumpList();
+          }
         }
         pushLog(
           "批次完成：成功 " +
             done.success +
+            " / 部分成功 " +
+            (done.partial_success ?? 0) +
             " / 跳过 " +
             done.skipped +
             " / 需密码 " +
@@ -1193,11 +1707,19 @@ export default function App() {
             (done.elapsed_ms / 1000).toFixed(1) +
             " 秒",
         );
-        if (normalDone && done.success === 0 && done.skipped > 0 && done.needs_password === 0) {
+        logCoalescerRef.current?.flushNow();
+        const historySkippedKeys = Array.from(historySkippedKeysRef.current);
+        if (
+          normalDone &&
+          done.success === 0 &&
+          (done.partial_success ?? 0) === 0 &&
+          done.needs_password === 0 &&
+          historySkippedKeys.length > 0
+        ) {
           const message = "文件因历史处理记录被跳过：可点「重新解压」，或在设置中清除处理记录";
           pushLog(message);
           setToast(message);
-          setSkipNotice(settleKeys.length > 0 ? settleKeys : null);
+          setSkipNotice(historySkippedKeys);
         } else {
           setSkipNotice(null);
         }
@@ -1205,9 +1727,7 @@ export default function App() {
         const pendingAuto = pendingAutoRunRef.current;
         pendingAutoRunRef.current = null;
         if (pendingAuto && done.cancelled === 0 && pendingAuto.keys.length > 0) {
-          const queuedSet = new Set(
-            tasksRef.current.filter((t) => t.phase === "queued").map((t) => t.key),
-          );
+          const queuedSet = new Set(idx.getStats().queuedKeys);
           const nextKeys = pendingAuto.keys.filter((k) => queuedSet.has(k));
           if (nextKeys.length > 0) {
             const layoutOverride = pendingAuto.layout;
@@ -1235,7 +1755,7 @@ export default function App() {
       disposed = true;
       for (const unlisten of unsubs) unlisten();
     };
-  }, [patchById, patchByKey, pushLog, refreshInfo]);
+  }, [addPaths, bumpList, finalizeAdded, flushCoalesced, loadHistory, pushLog, refreshInfo]);
 
   /* ---------- Tauri 拖放 ---------- */
 
@@ -1296,7 +1816,14 @@ export default function App() {
           setRunning(false);
           setPaused(false);
           setActivity("");
-          if (state.summary) setSummary(state.summary);
+          if (state.summary) {
+            setSummary(state.summary);
+            setSettledBatch(
+              state.summary.total > 0
+                ? { total: state.summary.total, settled: state.summary.total, summary: state.summary }
+                : null,
+            );
+          }
           void refreshInfo();
         }
       } catch {
@@ -1313,42 +1840,75 @@ export default function App() {
     };
   }, [running, refreshInfo]);
 
+  useEffect(() => {
+    if (!running) {
+      throughputRef.current.setWaitingInput(false, false);
+      setThroughputText("");
+      return;
+    }
+    const tick = () => {
+      const waiting = conflictPrompt !== null;
+      const otherActive =
+        waiting &&
+        taskIndexRef.current
+          .getFilteredKeys("running")
+          .some((k) => taskIndexRef.current.get(k)?.id !== conflictPrompt.taskId);
+      throughputRef.current.setWaitingInput(waiting, otherActive);
+      setThroughputText(formatThroughputSummary(throughputRef.current.snapshot()));
+    };
+    tick();
+    const timer = window.setInterval(tick, 350);
+    return () => window.clearInterval(timer);
+  }, [running, paused, conflictPrompt]);
+
   /* ---------- 派生数据 ---------- */
 
-  const counts: LiveCounts = summary
-    ? {
-        total: summary.total,
-        success: summary.success,
-        skipped: summary.skipped,
-        needs_password: summary.needs_password,
-        failed: summary.failed,
-        cancelled: summary.cancelled,
-        bytes: summary.bytes,
-      }
-    : live;
+  const counts: LiveCounts =
+    settledBatch?.summary
+      ? {
+          total: settledBatch.summary.total,
+          success: settledBatch.summary.success,
+          partial_success: settledBatch.summary.partial_success ?? 0,
+          skipped: settledBatch.summary.skipped,
+          needs_password: settledBatch.summary.needs_password,
+          failed: settledBatch.summary.failed,
+          cancelled: settledBatch.summary.cancelled,
+          bytes: settledBatch.summary.bytes,
+        }
+      : summary
+        ? {
+            total: summary.total,
+            success: summary.success,
+            partial_success: summary.partial_success ?? 0,
+            skipped: summary.skipped,
+            needs_password: summary.needs_password,
+            failed: summary.failed,
+            cancelled: summary.cancelled,
+            bytes: summary.bytes,
+          }
+        : live;
 
-  const batchTasks = useMemo(() => {
-    if (batchKeys.length === 0) return [];
-    const keys = new Set(batchKeys);
-    return tasks.filter((t) => keys.has(t.key));
-  }, [batchKeys, tasks]);
+  const structVersion = taskIndexRef.current.structVersion;
+  const queueStats = useMemo(() => {
+    void structVersion;
+    return taskIndexRef.current.getStats();
+  }, [structVersion]);
+
+  const getFilteredKeys = useCallback((filter: QueueFilter) => {
+    return taskIndexRef.current.getFilteredKeys(filter);
+  }, []);
 
   const batchProgress = useMemo(() => {
-    if (batchTasks.length === 0) return { percent: 0, known: false };
-    const doneCount = batchTasks.filter((t) => t.phase === "done").length;
-    if (doneCount === batchTasks.length) return { percent: 100, known: true };
-    const anyPercent = batchTasks.some((t) => t.phase === "done" || t.percent != null);
-    const sum = batchTasks.reduce(
-      (acc, t) => acc + (t.phase === "done" ? 100 : (t.percent ?? 0)),
-      0,
-    );
-    if (anyPercent) return { percent: Math.min(100, Math.round(sum / batchTasks.length)), known: true };
-    const finished = summary ? Math.min(summary.total, batchTasks.length) : 0;
-    return {
-      percent: Math.min(100, Math.round((finished / batchTasks.length) * 100)),
-      known: finished > 0,
-    };
-  }, [batchTasks, summary]);
+    void listVersion;
+    return computeMainBatchProgress({
+      running,
+      waitingInput: conflictPrompt !== null,
+      batchKeys,
+      getTask: (k) => taskIndexRef.current.get(k),
+      settledBatch,
+      summary,
+    });
+  }, [batchKeys, listVersion, running, settledBatch, summary, conflictPrompt]);
 
   const canOpenLogDir = Boolean(info && (info.logDir || info.configDir));
   const sevenZipMissing = Boolean(info && !info.sevenZip);
@@ -1434,6 +1994,19 @@ export default function App() {
 
             <button
               type="button"
+              className={"nav-chip" + (drawer === "history" ? " active" : "")}
+              onClick={() => {
+                setDrawer((cur) => (cur === "history" ? null : "history"));
+                void loadHistory();
+              }}
+              title="查看本地解压历史"
+            >
+              <HistoryIcon size={14} />
+              <span>历史</span>
+            </button>
+
+            <button
+              type="button"
               className={"nav-chip" + (drawer === "logs" ? " active" : "")}
               onClick={() => setDrawer((cur) => (cur === "logs" ? null : "logs"))}
               title="查看运行日志"
@@ -1510,9 +2083,12 @@ export default function App() {
       {/* 单画布主工作区 */}
       <main className="workspace">
         <QueueCanvas
-          tasks={tasks}
-          queuedTasks={queuedTasks}
-          retryableTasks={retryableTasks}
+          taskMap={taskIndexRef.current.byKey}
+          listVersion={listVersion}
+          queueStats={queueStats}
+          getFilteredKeys={getFilteredKeys}
+          scanState={scanState}
+          onCancelScan={cancelActiveScan}
           running={running}
           paused={paused}
           password={password}
@@ -1523,6 +2099,7 @@ export default function App() {
           summary={summary}
           counts={counts}
           batchProgress={batchProgress}
+          throughputText={throughputText}
           activity={activity}
           skipNotice={skipNotice}
           onPasswordChange={setPassword}
@@ -1549,8 +2126,15 @@ export default function App() {
           onReextractOne={reextractOne}
           onReveal={(p) => void reveal(p)}
           onInspect={(p) => void inspectFile(p)}
+          onPreview={(p) => setPreviewPath(p)}
           onRemoveTask={removeTask}
           onToggleWarnings={toggleWarnings}
+          onToggleVolumes={toggleVolumes}
+          onResumeNested={(task, pw, remember) => void resumeNested(task, pw, remember)}
+          onTaskContextMenu={(e, task) => {
+            e.preventDefault();
+            setContextMenu({ x: e.clientX, y: e.clientY, task });
+          }}
         />
       </main>
 
@@ -1579,13 +2163,57 @@ export default function App() {
         onClear={clearPasswords}
       />
 
+      <HistoryDrawer
+        open={drawer === "history"}
+        records={historyRecords}
+        onClose={() => setDrawer(null)}
+        onRefresh={loadHistory}
+        onReveal={reveal}
+        onReextract={(p) => {
+          setDrawer(null);
+          void addRaw([p], "历史记录", { forceAutoStart: true });
+        }}
+        onRemoveOne={removeHistoryItem}
+        onClearAll={clearAllHistory}
+      />
+
+      <PreviewDrawer
+        open={previewPath !== null}
+        path={previewPath}
+        layout={settings.layout}
+        outputRoot={settings.outputRoot}
+        onClose={() => setPreviewPath(null)}
+        onExtractNow={(p) => void startPaths([p])}
+      />
+
+      <ConflictDialog prompt={conflictPrompt} onResolve={handleResolveConflict} />
+
+      <TaskContextMenu
+        menu={contextMenu}
+        running={running}
+        onClose={() => setContextMenu(null)}
+        onPreview={(p) => setPreviewPath(p)}
+        onInspect={(p) => void inspectFile(p)}
+        onExtractOrReextract={(task) => {
+          if (task.phase === "done") reextractOne(task.path);
+          else void startPaths([task.path]);
+        }}
+        onReveal={(p) => void reveal(p)}
+        onToggleVolumes={toggleVolumes}
+        onRemove={removeTask}
+      />
+
       <LogsDrawer
         open={drawer === "logs"}
         logs={logs}
         canOpenDir={canOpenLogDir}
         onClose={() => setDrawer(null)}
         onCopy={() => void copyLogs()}
-        onClear={() => setLogs([])}
+        onClear={() => {
+          logCoalescerRef.current?.dispose();
+          logsRef.current = [];
+          setLogs([]);
+        }}
         onOpenDir={() => void revealLogDir()}
       />
 

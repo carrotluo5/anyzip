@@ -36,10 +36,12 @@ use anyzip_core::{
 };
 use anyzip_embedded_7z::{ensure_7z as ensure_embedded_7z, LICENSE_TEXT, SEVEN_ZIP_VERSION};
 use anyzip_unpack_core::{
-    archive_stem, expand_inputs, run_batch, util::human_bytes, CancelToken, ConflictPolicy,
-    Detection, Engine, FileKind, LayoutPolicy, PasswordState, PauseGate, ProcessedStore, RunConfig,
-    Settings, SevenZip, Sink, Summary, TaskEvent, TaskOutcome, TaskStatus, LEGACY_TMP_PREFIX,
-    MAX_NESTED_DEPTH, TMP_PREFIX,
+    archive_stem, expand_inputs,
+    queue::{run_batch_with_index, scan_inputs_streaming},
+    run_batch, util::human_bytes, CancelToken, ConcurrencyMode,
+    ConflictPolicy, Detection, Engine, FileKind, LayoutPolicy, PasswordState, PauseGate,
+    ProcessedStore, RunConfig, Settings, SevenZip, Sink, Summary, TaskEvent, TaskOutcome,
+    TaskStatus, LEGACY_TMP_PREFIX, MAX_NESTED_DEPTH, TMP_PREFIX,
 };
 
 const EXIT_OK: i32 = 0;
@@ -109,8 +111,9 @@ fn print_help() {
     println!("旧式兼容选项：-p/--password、-o/--output-dir、--conflict、--json、--inspect、");
     println!("              --config-path、--clear-password");
     println!();
-    println!("run 常用选项：-j/--jobs、-o/--output-dir、-p/--password（可重复）、");
-    println!("  --conflict rename|skip|overwrite、--layout smart|folder|direct、");
+    println!("run 常用选项：-j/--jobs N|auto、-o/--output-dir、-p/--password（可重复）、");
+    println!("  --conflict rename|skip|overwrite|overwrite_older|keep_larger|ask、");
+    println!("  --layout smart|folder|direct、");
     println!("  --no-recursive、--no-nested、--max-depth N、--keep-broken、--dry-run、");
     println!("  --force-documents、--allow-execute-sfx、--stop-on-error、--skip-processed、");
     println!("  --no-strip-junk、--try-empty-password、--json、--sevenzip PATH");
@@ -172,11 +175,11 @@ struct RunFlags {
     #[arg(short = 'o', long = "output-dir", value_name = "DIR")]
     output_dir: Option<PathBuf>,
 
-    /// Number of concurrent tasks
-    #[arg(short = 'j', long = "jobs", value_name = "N")]
-    jobs: Option<usize>,
+    /// Number of concurrent tasks (1-8) or "auto" for dynamic scheduling
+    #[arg(short = 'j', long = "jobs", value_name = "N|auto")]
+    jobs: Option<String>,
 
-    /// Conflict policy: rename | skip | overwrite (legacy "error" maps to skip)
+    /// Conflict policy: rename | skip | overwrite | overwrite_older | keep_larger | ask
     #[arg(long = "conflict", value_name = "POLICY")]
     conflict: Option<String>,
 
@@ -245,8 +248,17 @@ fn apply_run_flags(cfg: &mut RunConfig, flags: &RunFlags) -> Result<(), String> 
     if let Some(dir) = &flags.output_dir {
         cfg.output_root = Some(dir.clone());
     }
-    if let Some(jobs) = flags.jobs {
-        cfg.jobs = jobs.clamp(1, 8);
+    if let Some(raw_jobs) = &flags.jobs {
+        let trimmed = raw_jobs.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            cfg.concurrency_mode = ConcurrencyMode::Auto;
+        } else {
+            let n: usize = trimmed.parse().map_err(|_| {
+                format!("无效的 --jobs 值 {raw_jobs:?}（可用：1–8 的整数或 auto）")
+            })?;
+            cfg.concurrency_mode = ConcurrencyMode::Manual;
+            cfg.jobs = n.clamp(1, 8);
+        }
     }
     if let Some(value) = &flags.conflict {
         if value.eq_ignore_ascii_case("error") {
@@ -299,9 +311,12 @@ fn parse_conflict(value: &str) -> Result<ConflictPolicy, String> {
         "rename" => Ok(ConflictPolicy::Rename),
         "skip" => Ok(ConflictPolicy::Skip),
         "overwrite" => Ok(ConflictPolicy::Overwrite),
+        "overwrite_older" | "older" => Ok(ConflictPolicy::OverwriteOlder),
+        "keep_larger" | "larger" => Ok(ConflictPolicy::KeepLarger),
+        "ask" => Ok(ConflictPolicy::Ask),
         "error" => Ok(ConflictPolicy::Skip),
         other => Err(format!(
-            "无效的 --conflict 值 {other:?}（可用：rename、skip、overwrite）"
+            "无效的 --conflict 值 {other:?}（可用：rename、skip、overwrite、overwrite_older、keep_larger、ask）"
         )),
     }
 }
@@ -577,6 +592,9 @@ fn original_name(outcome: &TaskOutcome) -> String {
 /// folder. The engine only reports the destination root, so map its detection
 /// top-level names back onto that root and fall back to the root itself.
 fn legacy_outputs(outcome: &TaskOutcome) -> Vec<PathBuf> {
+    if !outcome.outputs.is_empty() {
+        return outcome.outputs.clone();
+    }
     let Some(dest) = &outcome.dest else {
         return Vec::new();
     };
@@ -793,9 +811,6 @@ async fn cmd_legacy(args: &[String]) -> i32 {
     install_ctrlc(cancel.clone());
     let gate = Arc::new(PauseGate::new());
     let run_summary = run_batch(engine.clone(), files.clone(), cancel, gate, sink).await;
-    if !cfg.dry_run && cfg.skip_processed {
-        let _ = engine.save_processed().await;
-    }
     let _ = std::fs::remove_file(&legacy_processed);
 
     let mut outcomes: Vec<TaskOutcome> = collected
@@ -938,16 +953,27 @@ fn effective_legacy_error(
                 None
             }
         }
-        Some(TaskStatus::Skipped) => {
-            if emulate_conflict_error {
-                let target = outcome
-                    .dest
-                    .as_ref()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|| outcome.path.display().to_string());
+        Some(TaskStatus::PartialSuccess) => {
+            if emulate_conflict_error && outcome.skipped_files > 0 {
                 Some((
                     "outputExists".to_string(),
-                    format!("output file already exists: {target}"),
+                    format!(
+                        "output file already exists: {}",
+                        legacy_conflict_target(outcome)
+                    ),
+                ))
+            } else {
+                None
+            }
+        }
+        Some(TaskStatus::Skipped) => {
+            if emulate_conflict_error {
+                Some((
+                    "outputExists".to_string(),
+                    format!(
+                        "output file already exists: {}",
+                        legacy_conflict_target(outcome)
+                    ),
                 ))
             } else {
                 None
@@ -1032,7 +1058,9 @@ fn legacy_file_outcome(outcome: &TaskOutcome, emulate_conflict_error: bool) -> F
         .unwrap_or((None, None));
     let outputs = legacy_outputs(outcome);
     let name = match outcome.status {
-        Some(TaskStatus::Success) | Some(TaskStatus::Skipped) => Some(original_name(outcome)),
+        Some(TaskStatus::Success)
+        | Some(TaskStatus::PartialSuccess)
+        | Some(TaskStatus::Skipped) => Some(original_name(outcome)),
         _ => None,
     };
     FileOutcome {
@@ -1088,7 +1116,15 @@ async fn cmd_run(args: &[String]) -> i32 {
     };
 
     let output_root = cfg.output_root.clone();
-    let files = expand_inputs(&cli.inputs, cfg.recursive, output_root.as_deref());
+    let (scanned, split_index, _) = scan_inputs_streaming(
+        &cli.inputs,
+        cfg.recursive,
+        output_root.as_deref(),
+        usize::MAX,
+        &CancelToken::new(),
+        |_, _, _| {},
+    );
+    let files: Vec<PathBuf> = scanned.into_iter().map(|e| e.path).collect();
     if files.is_empty() {
         eprintln!("错误：没有找到可处理的文件");
         return EXIT_USAGE;
@@ -1104,18 +1140,22 @@ async fn cmd_run(args: &[String]) -> i32 {
     let cancel = CancelToken::new();
     install_ctrlc(cancel.clone());
     let gate = Arc::new(PauseGate::new());
-    let summary: Summary = run_batch(engine.clone(), files, cancel, gate, sink).await;
-    // Only persist fingerprints when skipping is enabled; otherwise the store is
-    // not consulted and writing it would just leak debug/incidental paths.
-    if !cfg.dry_run && cfg.skip_processed {
-        let _ = engine.save_processed().await;
-    }
+    let summary: Summary = run_batch_with_index(
+        engine.clone(),
+        files,
+        Arc::new(split_index),
+        cancel,
+        gate,
+        sink,
+    )
+    .await;
 
     if cli.flags.json {
         let line = serde_json::json!({
             "type": "summary",
             "total": summary.total,
             "success": summary.success,
+            "partial_success": summary.partial_success,
             "skipped": summary.skipped,
             "needs_password": summary.needs_password,
             "failed": summary.failed,
@@ -1127,9 +1167,10 @@ async fn cmd_run(args: &[String]) -> i32 {
     } else {
         println!();
         println!(
-            "汇总：共 {} 个任务｜成功 {}｜跳过 {}｜需要密码 {}｜失败 {}｜取消 {}",
+            "汇总：共 {} 个任务｜成功 {}｜部分成功 {}｜跳过 {}｜需要密码 {}｜失败 {}｜取消 {}",
             summary.total,
             summary.success,
+            summary.partial_success,
             summary.skipped,
             summary.needs_password,
             summary.failed,
@@ -1171,7 +1212,7 @@ fn json_sink() -> Sink {
 fn run_human_sink() -> Sink {
     let last = Arc::new(Mutex::new((u64::MAX, u8::MAX)));
     Arc::new(move |event: TaskEvent| match event {
-        TaskEvent::TaskQueued { id, path, size } => {
+        TaskEvent::TaskQueued { id, path, size, .. } => {
             println!(
                 "[{id}] 加入队列：{}（{}）",
                 path.display(),
@@ -1218,19 +1259,62 @@ fn run_human_sink() -> Sink {
         }
         TaskEvent::TaskFinished { id, outcome } => {
             match outcome.status.unwrap_or(TaskStatus::Failed) {
-                TaskStatus::Success => println!(
-                    "[{id}] 完成：{}（{} 项，{}）",
-                    outcome
-                        .dest
-                        .as_ref()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_else(|| "?".to_string()),
-                    outcome.files,
-                    human_bytes(outcome.bytes)
-                ),
-                TaskStatus::Skipped => {
+                TaskStatus::Success => {
+                    let target = if outcome.outputs.len() == 1 {
+                        outcome.outputs[0].display().to_string()
+                    } else {
+                        outcome
+                            .dest
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "?".to_string())
+                    };
+                    let extra = if outcome.renamed_items > 0 {
+                        format!("，重命名 {} 项", outcome.renamed_items)
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "[{id}] 跳过：{}",
+                        "[{id}] 完成：{target}（{} 项，{}{extra}）",
+                        outcome.files,
+                        human_bytes(outcome.bytes)
+                    );
+                }
+                TaskStatus::PartialSuccess => {
+                    let target = if outcome.outputs.len() == 1 {
+                        outcome.outputs[0].display().to_string()
+                    } else {
+                        outcome
+                            .dest
+                            .as_ref()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_else(|| "?".to_string())
+                    };
+                    let skipped = if outcome.skipped_files > 0 {
+                        format!("，跳过 {} 项", outcome.skipped_files)
+                    } else {
+                        String::new()
+                    };
+                    let reason = outcome
+                        .reason
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!("：{s}"))
+                        .unwrap_or_default();
+                    println!(
+                        "[{id}] 部分成功：{target}（写入 {} 项{skipped}，{}）{reason}",
+                        outcome.files,
+                        human_bytes(outcome.bytes)
+                    );
+                }
+                TaskStatus::Skipped => {
+                    let skipped = if outcome.skipped_files > 0 {
+                        format!("（跳过 {} 项）", outcome.skipped_files)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "[{id}] 跳过{skipped}：{}",
                         outcome.reason.clone().unwrap_or_default()
                     )
                 }

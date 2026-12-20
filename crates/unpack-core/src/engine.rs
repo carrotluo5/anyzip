@@ -2,10 +2,10 @@
 //! detect -> (SSEFE decrypt) -> password -> re-list -> plan -> extract into staging
 //! -> security scrub -> nested cascade -> land -> record.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use regex::Regex;
@@ -14,13 +14,19 @@ use uuid::Uuid;
 use crate::cancel::{wait_pause_or_cancel, CancelToken, PauseGate};
 use crate::detect;
 use crate::error::{Result, UpError};
-use crate::layout::{self, MoveStats};
-use crate::processed::ProcessedStore;
-use crate::sevenzip::{ListResult, PwCheck, SevenZip};
+use crate::layout::{
+    self, BatchConflictState, ConflictAction, ConflictHandler, ConflictKind, LandConflictCtx,
+    MoveStats,
+};
+use crate::processed::{ProcessedOutputEntry, ProcessedStore};
+use crate::sevenzip::{ExtractStats, ListResult, PwCheck, SevenZip};
 use crate::split::{self, SplitFamily};
 use crate::ssefe::{self, SsefeError};
 use crate::types::*;
-use crate::util::{fingerprint, free_space, human_bytes, remove_path};
+use crate::util::{
+    delete_verified_file, fingerprint, free_space, human_bytes, inspect_file_identity,
+    normalize_path_key, path_exists_no_follow, remove_path, DeleteVerifiedOutcome,
+};
 
 /// Extensions that are ZIP containers but should not be expanded by accident.
 pub const DOC_EXTS: &[&str] = &[
@@ -109,12 +115,230 @@ fn non_first_candidate_warning(hit: &PasswordHit) -> Option<String> {
     (hit.tried > 1).then(|| format!("使用候选密码 #{} 成功", hit.tried))
 }
 
+/// Outcome of verifying a preserved [`NestedPending`] state before resuming.
+#[derive(Clone, Debug)]
+pub struct NestedVerifyResult {
+    pub valid: bool,
+    pub failure_kind: Option<NestedVerifyFailureKind>,
+    pub reason: Option<String>,
+    pub missing_paths: Vec<PathBuf>,
+    pub effective_entry: Option<PathBuf>,
+    pub split: Option<SplitGroupInfo>,
+}
+
+/// Validate that every task-owned retained intermediate file still exists with
+/// identical OS object identity, size, and SHA-256 digest (rejecting symlinks,
+/// reparse points, and same-byte replacement copies).
+/// For split families, newly added volumes belonging to the same family are
+/// allowed to fill missing volume slots, and are never marked as task-owned.
+pub fn verify_nested_pending(pending: &NestedPending) -> NestedVerifyResult {
+    if pending.retained_files.is_empty() {
+        return NestedVerifyResult {
+            valid: false,
+            failure_kind: Some(NestedVerifyFailureKind::InvalidRecord),
+            reason: Some("缺少可信的中间文件校验记录，请从原始压缩包重新开始".into()),
+            missing_paths: vec![pending.resume_entry.clone()],
+            effective_entry: None,
+            split: None,
+        };
+    }
+
+    let mut missing_paths: Vec<PathBuf> = Vec::new();
+    for rec in &pending.retained_files {
+        match inspect_file_identity(&rec.path) {
+            Ok(cur) => {
+                if rec.volume_id.is_none()
+                    || rec.file_id.is_none()
+                    || cur.volume_id.is_none()
+                    || cur.file_id.is_none()
+                {
+                    return NestedVerifyResult {
+                        valid: false,
+                        failure_kind: Some(NestedVerifyFailureKind::UnverifiableIdentity),
+                        reason: Some(format!(
+                            "无法核实中间内层文件对象身份，已保护现有文件：{}，请从原始压缩包重新开始",
+                            rec.path.display()
+                        )),
+                        missing_paths,
+                        effective_entry: None,
+                        split: None,
+                    };
+                }
+                if cur.volume_id != rec.volume_id
+                    || cur.file_id != rec.file_id
+                    || cur.size != rec.size
+                    || !cur.sha256.eq_ignore_ascii_case(&rec.sha256)
+                {
+                    return NestedVerifyResult {
+                        valid: false,
+                        failure_kind: Some(NestedVerifyFailureKind::InputChanged),
+                        reason: Some(format!(
+                            "中间内层文件已被修改或替换，已保护现有文件：{}，请从原始压缩包重新开始",
+                            rec.path.display()
+                        )),
+                        missing_paths,
+                        effective_entry: None,
+                        split: None,
+                    };
+                }
+            }
+            Err(UpError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                missing_paths.push(rec.path.clone());
+            }
+            Err(err) => {
+                return NestedVerifyResult {
+                    valid: false,
+                    failure_kind: Some(NestedVerifyFailureKind::InputChanged),
+                    reason: Some(format!(
+                        "中间内层文件无法读取或不再是普通文件，已保护现有数据：{}（{err}），请从原始压缩包重新开始",
+                        rec.path.display()
+                    )),
+                    missing_paths,
+                    effective_entry: None,
+                    split: None,
+                };
+            }
+        }
+    }
+    if !missing_paths.is_empty() {
+        return NestedVerifyResult {
+            valid: false,
+            failure_kind: Some(NestedVerifyFailureKind::InputMissing),
+            reason: Some(format!(
+                "中间内层文件已不存在或失效：{}，请从原始压缩包重新开始",
+                missing_paths[0].display()
+            )),
+            missing_paths,
+            effective_entry: None,
+            split: None,
+        };
+    }
+
+    if pending.is_split {
+        let probe = if pending.resume_entry.is_file() {
+            pending.resume_entry.clone()
+        } else {
+            pending.retained_files[0].path.clone()
+        };
+        let Some(family) = split::discover(&probe) else {
+            return NestedVerifyResult {
+                valid: false,
+                failure_kind: Some(NestedVerifyFailureKind::InputMissing),
+                reason: Some("无法识别保留的内层分卷组，请从原始压缩包重新开始".into()),
+                missing_paths: vec![probe],
+                effective_entry: None,
+                split: None,
+            };
+        };
+        let family_keys: HashSet<PathBuf> = family
+            .volumes
+            .iter()
+            .map(|v| normalize_path_key(&v.path))
+            .collect();
+        if !pending
+            .retained_files
+            .iter()
+            .all(|r| family_keys.contains(&normalize_path_key(&r.path)))
+        {
+            return NestedVerifyResult {
+                valid: false,
+                failure_kind: Some(NestedVerifyFailureKind::InputChanged),
+                reason: Some("内层分卷目录已发生变化，请从原始压缩包重新开始".into()),
+                missing_paths: Vec::new(),
+                effective_entry: None,
+                split: Some(family.to_group_info()),
+            };
+        }
+        let info = family.to_group_info();
+        if let Some(hint) = &info.missing_hint {
+            return NestedVerifyResult {
+                valid: false,
+                failure_kind: Some(NestedVerifyFailureKind::MissingVolume),
+                reason: Some(format!(
+                    "内层分卷尚未齐备（{hint}），请将缺失分卷放到 {} 后再继续",
+                    pending.dest_dir.display()
+                )),
+                missing_paths: Vec::new(),
+                effective_entry: None,
+                split: Some(info),
+            };
+        }
+        let Some(first) = family.first() else {
+            return NestedVerifyResult {
+                valid: false,
+                failure_kind: Some(NestedVerifyFailureKind::MissingVolume),
+                reason: Some(format!(
+                    "缺少内层分卷首卷：{}，请放到 {} 后再继续",
+                    family.expected_first_name(),
+                    pending.dest_dir.display()
+                )),
+                missing_paths: vec![pending.dest_dir.join(family.expected_first_name())],
+                effective_entry: None,
+                split: Some(info),
+            };
+        };
+        return NestedVerifyResult {
+            valid: true,
+            failure_kind: None,
+            reason: None,
+            missing_paths: Vec::new(),
+            effective_entry: Some(first.path.clone()),
+            split: Some(info),
+        };
+    }
+
+    let entry_key = normalize_path_key(&pending.resume_entry);
+    if !pending
+        .retained_files
+        .iter()
+        .any(|r| normalize_path_key(&r.path) == entry_key)
+    {
+        return NestedVerifyResult {
+            valid: false,
+            failure_kind: Some(NestedVerifyFailureKind::InvalidRecord),
+            reason: Some("内层续接入口不在任务保留清单内，已拒绝继续以保护文件".into()),
+            missing_paths: Vec::new(),
+            effective_entry: None,
+            split: None,
+        };
+    }
+    NestedVerifyResult {
+        valid: true,
+        failure_kind: None,
+        reason: None,
+        missing_paths: Vec::new(),
+        effective_entry: Some(pending.resume_entry.clone()),
+        split: None,
+    }
+}
+
 pub struct Engine {
     pub sz: SevenZip,
     pub cfg: RunConfig,
     /// Fingerprints of already processed archives (`processed.json`). Loaded at
     /// construction, mutated in `process_file`, flushed by `run_batch`.
     processed: Mutex<ProcessedStore>,
+    /// Shared per-batch conflict resolution state (supports `ConflictPolicy::Ask`).
+    conflicts: Arc<BatchConflictState>,
+    conflict_handler: Option<ConflictHandler>,
+    /// Trusted retained intermediate snapshots emitted by this Engine instance.
+    pending_resumes: Mutex<HashMap<String, NestedPending>>,
+    /// Active single-flight resume IDs currently executing on this Engine.
+    in_flight_resumes: Mutex<HashSet<String>>,
+}
+
+struct InFlightResumeGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for InFlightResumeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.id.is_empty() {
+            let mut guard = self.set.lock().unwrap_or_else(|p| p.into_inner());
+            guard.remove(&self.id);
+        }
+    }
 }
 
 /// Removes a path when dropped, unless `keep()` was called — temp files never leak.
@@ -143,11 +367,368 @@ impl Engine {
             .processed_path
             .clone()
             .unwrap_or_else(ProcessedStore::default_path);
+        let processed = if cfg.skip_processed {
+            ProcessedStore::load(path)
+        } else {
+            ProcessedStore::empty(path)
+        };
         Self {
             sz,
-            processed: Mutex::new(ProcessedStore::load(path)),
+            processed: Mutex::new(processed),
             cfg,
+            conflicts: Arc::new(BatchConflictState::new(None)),
+            conflict_handler: None,
+            pending_resumes: Mutex::new(HashMap::new()),
+            in_flight_resumes: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn record_pending_resume(&self, pending: &NestedPending) {
+        if pending.resume_id.is_empty() {
+            return;
+        }
+        let mut map = self
+            .pending_resumes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.insert(pending.resume_id.clone(), pending.clone());
+    }
+
+    pub fn lookup_pending_resume(&self, resume_id: &str) -> Option<NestedPending> {
+        self.pending_resumes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(resume_id)
+            .cloned()
+    }
+
+    pub fn remove_pending_resume(&self, resume_id: &str) -> bool {
+        if resume_id.is_empty() {
+            return false;
+        }
+        self.pending_resumes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(resume_id)
+            .is_some()
+    }
+
+    pub fn pending_resume_count(&self) -> usize {
+        self.pending_resumes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
+    pub fn clear_pending_resumes(&self) {
+        self.pending_resumes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    fn find_pending_resume_by_entry(&self, resume_entry: &Path, dest_dir: &Path) -> Option<NestedPending> {
+        let entry_key = normalize_path_key(resume_entry);
+        let dest_key = normalize_path_key(dest_dir);
+        self.pending_resumes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .find(|p| {
+                normalize_path_key(&p.resume_entry) == entry_key
+                    && normalize_path_key(&p.dest_dir) == dest_key
+            })
+            .cloned()
+    }
+
+    /// Attach an interactive conflict resolver for `ConflictPolicy::Ask`.
+    pub fn with_conflict_handler(mut self, handler: Option<ConflictHandler>) -> Self {
+        self.conflict_handler = handler.clone();
+        self.conflicts = Arc::new(BatchConflictState::new(handler));
+        self
+    }
+
+    /// Resume extraction using a trusted [`NestedPending`] snapshot created by
+    /// the Rust core (verifies integrity before and again before cleanup,
+    /// preserves user-added volumes, and strictly enforces original max depth).
+    pub async fn resume_nested(
+        &self,
+        id: u64,
+        pending: &NestedPending,
+        cancel: &CancelToken,
+        gate: &PauseGate,
+        emit: &mut (dyn FnMut(TaskEvent) + Send),
+    ) -> TaskOutcome {
+        let started = Instant::now();
+        let origin_path = if !pending.origin_path.as_os_str().is_empty() {
+            pending.origin_path.clone()
+        } else {
+            pending.resume_entry.clone()
+        };
+        if cancel.is_cancelled() {
+            return TaskOutcome {
+                task_id: id,
+                status: Some(TaskStatus::Cancelled),
+                path: origin_path,
+                dest: Some(pending.dest_dir.clone()),
+                reason: Some("已取消".into()),
+                nested_pending: Some(pending.clone()),
+                integrity_issues: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+
+        let _in_flight_guard = if !pending.resume_id.is_empty() {
+            let mut set = self
+                .in_flight_resumes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if !set.insert(pending.resume_id.clone()) {
+                return TaskOutcome {
+                    task_id: id,
+                    status: Some(TaskStatus::Failed),
+                    path: origin_path,
+                    dest: Some(pending.dest_dir.clone()),
+                    reason: Some("该内层续接任务正在执行，请勿重复触发".into()),
+                    nested_pending: Some(pending.clone()),
+                    integrity_issues: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                };
+            }
+            Some(InFlightResumeGuard {
+                set: &self.in_flight_resumes,
+                id: pending.resume_id.clone(),
+            })
+        } else {
+            None
+        };
+
+        let verify = verify_nested_pending(pending);
+        if !verify.valid {
+            if verify.failure_kind == Some(NestedVerifyFailureKind::MissingVolume) {
+                let mut kept = pending.clone();
+                if let Some(reason) = &verify.reason {
+                    kept.reason = reason.clone();
+                }
+                if let Some(info) = &verify.split {
+                    kept.missing_hint = info.missing_hint.clone();
+                }
+                self.record_pending_resume(&kept);
+                let warn_line = verify
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "内层分卷尚未齐备，请补齐后继续".into());
+                return TaskOutcome {
+                    task_id: id,
+                    status: Some(TaskStatus::PartialSuccess),
+                    path: origin_path,
+                    dest: Some(pending.dest_dir.clone()),
+                    reason: verify.reason,
+                    warnings: vec![warn_line],
+                    nested_pending: Some(kept),
+                    integrity_issues: true,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    ..Default::default()
+                };
+            }
+            self.remove_pending_resume(&pending.resume_id);
+            return TaskOutcome {
+                task_id: id,
+                status: Some(TaskStatus::Failed),
+                path: origin_path,
+                dest: Some(pending.dest_dir.clone()),
+                reason: verify.reason,
+                integrity_issues: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+        let Some(effective_entry) = verify.effective_entry else {
+            return TaskOutcome {
+                task_id: id,
+                status: Some(TaskStatus::Failed),
+                path: origin_path,
+                dest: Some(pending.dest_dir.clone()),
+                reason: Some("无法确定内层续接入口，请从原始压缩包重新开始".into()),
+                integrity_issues: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        };
+
+        let orig_max_depth = if pending.max_depth > 0 {
+            pending.max_depth
+        } else {
+            self.cfg.effective_max_depth()
+        };
+        let remaining = orig_max_depth.saturating_sub(pending.consumed_depth);
+        if remaining == 0 {
+            let reason = format!(
+                "已达原始最大嵌套层数（{orig_max_depth}），已停止继续解包并保留：{}",
+                effective_entry.display()
+            );
+            return TaskOutcome {
+                task_id: id,
+                status: Some(TaskStatus::PartialSuccess),
+                path: origin_path,
+                dest: Some(pending.dest_dir.clone()),
+                reason: Some(reason.clone()),
+                warnings: vec![reason],
+                integrity_issues: true,
+                nested_pending: Some(pending.clone()),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        }
+
+        let mut child_cfg = self.cfg.clone();
+        child_cfg.output_root = Some(pending.dest_dir.clone());
+        child_cfg.skip_processed = false;
+        child_cfg.nested = true;
+        child_cfg.layout = pending.layout;
+        child_cfg.conflict = pending.conflict;
+        child_cfg.max_depth = orig_max_depth;
+
+        let child_sz = SevenZip::with_password_mode(self.sz.exe.clone(), self.sz.password_mode);
+        let child_engine = Engine {
+            sz: child_sz,
+            cfg: child_cfg,
+            processed: Mutex::new(ProcessedStore::empty(ProcessedStore::default_path())),
+            conflicts: Arc::clone(&self.conflicts),
+            conflict_handler: self.conflict_handler.clone(),
+            pending_resumes: Mutex::new(HashMap::new()),
+            in_flight_resumes: Mutex::new(HashSet::new()),
+        };
+
+        // Pass `remaining - 1` as the explicit nested budget so `0` stops
+        // immediately after unpacking this resumed layer (never boosted to 1).
+        // Box the large inner future so Windows debug builds (1 MiB main thread stack)
+        // never overflow when resuming through `process_file_internal`.
+        let mut outcome = Box::pin(child_engine.process_file_internal(
+            id,
+            &effective_entry,
+            None,
+            cancel,
+            gate,
+            emit,
+            Some(remaining - 1),
+            pending.consumed_depth + 1,
+            Some(orig_max_depth),
+            Some(&origin_path),
+        ))
+        .await;
+
+        // Clean up ONLY task-owned retained intermediates using handle-verified
+        // OS object identity + size + SHA-256 checks. Never falls back to
+        // recursive directory removal; any mismatch/lock/error leaves the file
+        // intact and emits a visible warning without dropping written outputs.
+        if outcome.status == Some(TaskStatus::Success)
+            && !outcome.integrity_issues
+            && outcome.files > 0
+        {
+            let output_keys: HashSet<PathBuf> = outcome
+                .outputs
+                .iter()
+                .map(|p| normalize_path_key(p))
+                .collect();
+            for rec in &pending.retained_files {
+                let key = normalize_path_key(&rec.path);
+                if output_keys.contains(&key) {
+                    continue;
+                }
+                match delete_verified_file(
+                    &rec.path,
+                    rec.size,
+                    &rec.sha256,
+                    rec.volume_id,
+                    rec.file_id,
+                ) {
+                    DeleteVerifiedOutcome::Deleted | DeleteVerifiedOutcome::Missing => {}
+                    DeleteVerifiedOutcome::UnverifiableIdentity => {
+                        outcome.warnings.push(format!(
+                            "无法核实中间文件对象身份，已保留未删除：{}",
+                            rec.path.display()
+                        ));
+                    }
+                    DeleteVerifiedOutcome::NotRegularFile => {
+                        outcome.warnings.push(format!(
+                            "中间路径已变为目录或链接，已拒绝删除并保留：{}",
+                            rec.path.display()
+                        ));
+                    }
+                    DeleteVerifiedOutcome::IdentityChanged => {
+                        outcome.warnings.push(format!(
+                            "中间文件对象已被替换，已保留未删除：{}",
+                            rec.path.display()
+                        ));
+                    }
+                    DeleteVerifiedOutcome::ContentChanged => {
+                        outcome.warnings.push(format!(
+                            "中间文件内容在续接后发生变化，已保留未删除：{}",
+                            rec.path.display()
+                        ));
+                    }
+                    DeleteVerifiedOutcome::Failed(err) => {
+                        outcome.warnings.push(format!(
+                            "中间文件清理失败（可能被占用），已保留未删除：{}（{err}）",
+                            rec.path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        outcome.path = origin_path;
+        if let Some(child_pending) = outcome.nested_pending.as_ref() {
+            self.record_pending_resume(child_pending);
+            if !pending.resume_id.is_empty() && child_pending.resume_id != pending.resume_id {
+                self.remove_pending_resume(&pending.resume_id);
+            }
+        } else if outcome.status == Some(TaskStatus::Success) {
+            self.remove_pending_resume(&pending.resume_id);
+        } else if matches!(
+            outcome.status,
+            Some(TaskStatus::Cancelled) | Some(TaskStatus::NeedsPassword)
+        ) {
+            self.record_pending_resume(pending);
+            outcome.nested_pending = Some(pending.clone());
+        }
+        outcome
+    }
+
+    /// Legacy signature kept for callers passing `(resume_entry, inner_paths, dest_dir, depth_offset)`:
+    /// strictly looks up the trusted snapshot recorded on this `Engine` instance
+    /// and never trusts arbitrary caller-supplied `inner_paths` or `depth_offset`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resume_nested_task(
+        &self,
+        id: u64,
+        resume_entry: &Path,
+        _inner_paths: &[PathBuf],
+        dest_dir: &Path,
+        _depth_offset: usize,
+        cancel: &CancelToken,
+        gate: &PauseGate,
+        emit: &mut (dyn FnMut(TaskEvent) + Send),
+    ) -> TaskOutcome {
+        let started = Instant::now();
+        let Some(trusted) = self.find_pending_resume_by_entry(resume_entry, dest_dir) else {
+            return TaskOutcome {
+                task_id: id,
+                status: Some(TaskStatus::Failed),
+                path: resume_entry.to_path_buf(),
+                dest: Some(dest_dir.to_path_buf()),
+                reason: Some(format!(
+                    "未找到可信的中间文件记录或状态已过期：{}，请从原始压缩包重新开始",
+                    resume_entry.display()
+                )),
+                integrity_issues: true,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                ..Default::default()
+            };
+        };
+        self.resume_nested(id, &trusted, cancel, gate, emit).await
     }
 
     fn processed_lock(&self) -> std::sync::MutexGuard<'_, ProcessedStore> {
@@ -156,11 +737,10 @@ impl Engine {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Persist the processed-fingerprint store. Called once when a batch ends;
-    /// write failures are non-fatal (the next batch simply re-extracts).
+    /// Persist the processed-fingerprint store when mutated. Called once when a
+    /// batch ends; write failures are non-fatal (the next batch simply re-extracts).
     pub async fn save_processed(&self) {
-        let store = self.processed_lock();
-        let _ = store.save();
+        let _ = self.processed_lock().save_if_dirty();
     }
 
     /// Number of fingerprints currently remembered.
@@ -181,6 +761,51 @@ impl Engine {
         cancel: &CancelToken,
         gate: &PauseGate,
         emit: &mut (dyn FnMut(TaskEvent) + Send),
+    ) -> TaskOutcome {
+        self.process_file_with_split(id, path, None, cancel, gate, emit)
+            .await
+    }
+
+    /// Process a single archive reusing a pre-computed split-family lookup when
+    /// supplied by a batch `SplitIndex`. Passing `None` falls back to scanning
+    /// the archive's parent directory directly.
+    pub async fn process_file_with_split(
+        &self,
+        id: u64,
+        path: &Path,
+        known_split: Option<Option<Arc<SplitFamily>>>,
+        cancel: &CancelToken,
+        gate: &PauseGate,
+        emit: &mut (dyn FnMut(TaskEvent) + Send),
+    ) -> TaskOutcome {
+        Box::pin(self.process_file_internal(
+            id,
+            path,
+            known_split,
+            cancel,
+            gate,
+            emit,
+            None,
+            0,
+            None,
+            None,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn process_file_internal(
+        &self,
+        id: u64,
+        path: &Path,
+        known_split: Option<Option<Arc<SplitFamily>>>,
+        cancel: &CancelToken,
+        gate: &PauseGate,
+        emit: &mut (dyn FnMut(TaskEvent) + Send),
+        nested_budget: Option<usize>,
+        base_consumed_depth: usize,
+        original_max_depth: Option<usize>,
+        origin_override: Option<&Path>,
     ) -> TaskOutcome {
         let started = Instant::now();
         let cfg = &self.cfg;
@@ -217,7 +842,10 @@ impl Engine {
         // sibling volumes by name in the same folder. run_batch already collapses
         // families, but a single dropped later volume must still give an
         // actionable reason — and work when the first volume exists on disk.
-        let split_family = split::discover(path);
+        let split_family: Option<Arc<SplitFamily>> = match known_split {
+            Some(precomputed) => precomputed,
+            None => split::discover(path).map(Arc::new),
+        };
         // Report the whole volume family on the outcome so the GUI can settle
         // the status rows of the sibling volumes too (only the first volume
         // becomes a task). Must be set before any bail below, including the
@@ -243,10 +871,20 @@ impl Engine {
         // The sample hash is only needed for the opt-in processed store. When it
         // is computed here it is handed to `detect` so the file is never hashed
         // twice; with the store off detection stays the only reader.
+        let expected_parent = cfg
+            .output_root
+            .clone()
+            .or_else(|| path.parent().map(Path::to_path_buf))
+            .unwrap_or_else(|| PathBuf::from("."));
         let mut fp = String::new();
         if cfg.skip_processed {
             fp = fingerprint(&source_path).unwrap_or_default();
-            if !fp.is_empty() && self.processed_lock().contains(&fp) {
+            if !fp.is_empty()
+                && self
+                    .processed_lock()
+                    .should_skip(&fp, &expected_parent)
+                    .is_some()
+            {
                 bail!(
                     TaskStatus::Skipped,
                     "已处理过（历史记录跳过）：如需重新解压请点「重新解压」或在设置中关闭「跳过已处理」"
@@ -260,11 +898,12 @@ impl Engine {
             stage: "detect".into(),
             detail: None,
         });
-        let mut det = match detect::detect_with_fingerprint(
+        let mut det = match detect::detect_with_context(
             &self.sz,
             &source_path,
             cancel,
             if fp.is_empty() { None } else { Some(fp.as_str()) },
+            detect::KnownSplit::Checked(split_family.as_deref()),
         )
         .await
         {
@@ -426,9 +1065,10 @@ impl Engine {
                         det.top_level = l.top_level(cfg.strip_junk);
                         det.total_uncompressed = l.total_uncompressed();
                         det.total_entries = l.file_count();
-                        det.encrypted_entries = l.encrypted_entries().count();
+                        det.encrypted_entries = l.encrypted_count();
                         det.quick_entry = l.smallest_encrypted().map(|e| e.raw_path.clone());
                         det.listing_ok_no_pw = true;
+                        out.detection = Some(det.clone());
                         emit(TaskEvent::TaskDetected {
                             id,
                             detection: det.clone(),
@@ -716,6 +1356,7 @@ impl Engine {
         }
 
         // --- extract into staging (unless the self-extractor already did) -----
+        let mut integrity_issues = false;
         let staging: PathBuf = match produced.take() {
             Some((dir, _)) => dir,
             None => {
@@ -750,11 +1391,13 @@ impl Engine {
 
                 let pool = password_candidates(cfg, &det);
                 let mut tried = out.passwords_tried;
+                let expected_total = (det.total_uncompressed > 0).then_some(det.total_uncompressed);
                 match self
                     .extract_with_password_retry(
                         id,
                         &read_path,
                         &dir,
+                        expected_total,
                         chosen.clone(),
                         &pool,
                         &mut tried,
@@ -764,9 +1407,13 @@ impl Engine {
                     )
                     .await
                 {
-                    Ok(hit) => {
+                    Ok((hit, extract_stats)) => {
                         chosen = hit;
                         out.passwords_tried = tried;
+                        if extract_stats.warnings > 0 {
+                            integrity_issues = true;
+                            push_extract_warnings(&extract_stats, None, &mut warnings);
+                        }
                     }
                     Err(UpError::Cancelled) => bail!(TaskStatus::Cancelled, "已取消"),
                     Err(UpError::PasswordRequired) => {
@@ -788,7 +1435,9 @@ impl Engine {
         };
 
         // --- security scrub + junk strip + empty check ------------------------
-        scrub_staging(&staging, &mut warnings);
+        if scrub_staging(&staging, &mut warnings) > 0 {
+            integrity_issues = true;
+        }
         let mut items: Vec<PathBuf> = fs::read_dir(&staging)
             .map(|rd| rd.flatten().map(|e| e.path()).collect())
             .unwrap_or_default();
@@ -803,14 +1452,33 @@ impl Engine {
                 !layout::is_junk_name(&name)
             });
         }
+        items.sort();
         if items.is_empty() {
             bail!(TaskStatus::Failed, "解压未产出文件");
         }
+        let outer_top: Vec<String> = items
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .collect();
+        if !outer_top.is_empty() && outer_top != det.top_level {
+            det.top_level = outer_top;
+            out.detection = Some(det.clone());
+        }
 
         // --- nested cascade: keep unpacking while the result is one archive file
+        struct NestedStopInfo {
+            consumed_delta: usize,
+            cause: String,
+            reason: String,
+            missing_hint: Option<String>,
+            is_split: bool,
+            expected_first_name: Option<String>,
+        }
         let mut nested_depth = 0usize;
+        let mut nested_stop: Option<NestedStopInfo> = None;
         if cfg.nested {
-            let max_depth = cfg.effective_max_depth();
+            let max_depth = nested_budget.unwrap_or_else(|| cfg.effective_max_depth());
+            let total_max_depth = original_max_depth.unwrap_or_else(|| cfg.effective_max_depth());
             let mut seen_fps: HashSet<String> = HashSet::new();
             if !det.fingerprint.is_empty() {
                 seen_fps.insert(det.fingerprint.clone());
@@ -824,9 +1492,48 @@ impl Engine {
                     .map(|rd| rd.flatten().map(|e| e.path()).collect())
                     .unwrap_or_default();
                 entries.sort();
-                // A split family is one logical archive even though it is several
-                // files on disk; 7-Zip only needs the first volume.
-                let family = split::family_from_entries(&entries);
+                // Distinguish genuine incomplete split families (e.g. .002 + .003)
+                // from ordinary multi-file directories.
+                let family = split::family_from_entries_any(&entries);
+                if let Some(fam) = &family {
+                    if fam.missing_first() {
+                        let expected_first = fam.expected_first_name();
+                        let hint = format!("缺少首卷/主卷：{expected_first}");
+                        let msg = format!(
+                            "内层分卷「{}」缺少首卷 {expected_first}，请补齐后放到输出目录再继续解压",
+                            fam.base
+                        );
+                        warnings.push(msg.clone());
+                        nested_stop = Some(NestedStopInfo {
+                            consumed_delta: nested_depth,
+                            cause: "missing_volume".into(),
+                            reason: msg,
+                            missing_hint: Some(hint),
+                            is_split: true,
+                            expected_first_name: Some(expected_first),
+                        });
+                        integrity_issues = true;
+                        break;
+                    }
+                    if let Some(gap) = fam.missing_continuation_hint() {
+                        let hint = format!("缺少后续卷：{gap}");
+                        let msg = format!(
+                            "内层分卷「{}」缺少中间卷 {gap}，请补齐后放到输出目录再继续解压",
+                            fam.base
+                        );
+                        warnings.push(msg.clone());
+                        nested_stop = Some(NestedStopInfo {
+                            consumed_delta: nested_depth,
+                            cause: "missing_volume".into(),
+                            reason: msg,
+                            missing_hint: Some(hint),
+                            is_split: true,
+                            expected_first_name: None,
+                        });
+                        integrity_issues = true;
+                        break;
+                    }
+                }
                 let inner_paths: Vec<PathBuf> = match &family {
                     Some(family) => family.volumes.iter().map(|v| v.path.clone()).collect(),
                     None => {
@@ -879,9 +1586,22 @@ impl Engine {
                     break;
                 }
                 if nested_depth >= max_depth {
+                    let msg = format!(
+                        "已达最大嵌套层数（{total_max_depth}），保留未解包的内层归档：{inner_name}"
+                    );
                     det.notes.push(format!(
-                        "已达最大嵌套层数（{max_depth}），保留 {inner_name}"
+                        "已达最大嵌套层数（{total_max_depth}），保留 {inner_name}"
                     ));
+                    warnings.push(msg.clone());
+                    nested_stop = Some(NestedStopInfo {
+                        consumed_delta: nested_depth,
+                        cause: "max_depth".into(),
+                        reason: msg,
+                        missing_hint: None,
+                        is_split: family.is_some(),
+                        expected_first_name: None,
+                    });
+                    integrity_issues = true;
                     break;
                 }
                 // Loop protection: a layer that repeats a fingerprint we have
@@ -890,14 +1610,17 @@ impl Engine {
                     && !seen_fps.insert(det_inner.fingerprint.clone())
                 {
                     warnings.push(format!("检测到循环嵌套，停止级联：{inner_name}"));
+                    integrity_issues = true;
                     break;
                 }
+                let layer_is_split = family.is_some();
                 nested_depth += 1;
+                let total_layer = base_consumed_depth + nested_depth;
                 nested_guards.push(TempGuard(det_inner.carved_path.clone()));
                 emit(TaskEvent::TaskStage {
                     id,
                     stage: "nested".into(),
-                    detail: Some(format!("解压内层：{inner_name}")),
+                    detail: Some(format!("解压内层（第 {total_layer} 层）：{inner_name}")),
                 });
 
                 let mut inner_guard = TempGuard(None);
@@ -919,17 +1642,37 @@ impl Engine {
                         Ok(v) => v,
                         Err(UpError::Cancelled) => bail!(TaskStatus::Cancelled, "已取消"),
                         Err(e) => {
-                            warnings.push(format!(
+                            let msg = format!(
                                 "内层 Paranoia 归档「{inner_name}」密码检测失败：{e}，保留外层内容"
-                            ));
+                            );
+                            warnings.push(msg.clone());
+                            nested_stop = Some(NestedStopInfo {
+                                consumed_delta: nested_depth - 1,
+                                cause: "extract_failed".into(),
+                                reason: msg,
+                                missing_hint: None,
+                                is_split: layer_is_split,
+                                expected_first_name: None,
+                            });
+                            integrity_issues = true;
                             break;
                         }
                     };
                     let Some(hit) = found else {
                         emit(TaskEvent::TaskPasswordMissing { id, tried });
-                        warnings.push(format!(
+                        let msg = format!(
                             "内层 Paranoia 归档「{inner_name}」需要密码（已试 {tried} 个候选），保留外层内容"
-                        ));
+                        );
+                        warnings.push(msg.clone());
+                        nested_stop = Some(NestedStopInfo {
+                            consumed_delta: nested_depth - 1,
+                            cause: "needs_password".into(),
+                            reason: msg,
+                            missing_hint: None,
+                            is_split: layer_is_split,
+                            expected_first_name: None,
+                        });
+                        integrity_issues = true;
                         break;
                     };
                     if let Some(family) = &encrypted_family {
@@ -941,10 +1684,20 @@ impl Engine {
                             Uuid::new_v4().simple()
                         ));
                         if let Err(e) = fs::create_dir_all(&volumes_dir) {
-                            warnings.push(format!(
+                            let msg = format!(
                                 "无法创建内层暂存目录 {}：{e}，保留外层内容",
                                 volumes_dir.display()
-                            ));
+                            );
+                            warnings.push(msg.clone());
+                            nested_stop = Some(NestedStopInfo {
+                                consumed_delta: nested_depth - 1,
+                                cause: "extract_failed".into(),
+                                reason: msg,
+                                missing_hint: None,
+                                is_split: layer_is_split,
+                                expected_first_name: None,
+                            });
+                            integrity_issues = true;
                             break;
                         }
                         volumes_guard.set(volumes_dir.clone());
@@ -975,16 +1728,36 @@ impl Engine {
                                     id,
                                     tried: decrypt_tried,
                                 });
-                                warnings.push(format!(
+                                let msg = format!(
                                     "内层 Paranoia 分卷「{inner_name}」密码被拒绝（已尝试 {decrypt_tried} 个候选），保留外层内容"
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "needs_password".into(),
+                                    reason: msg,
+                                    missing_hint: None,
+                                    is_split: layer_is_split,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                             Err(e) => {
-                                warnings.push(format!(
+                                let msg = format!(
                                     "内层 Paranoia 分卷「{inner_name}」解密失败：{}，保留外层内容",
                                     e.message()
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "extract_failed".into(),
+                                    reason: msg,
+                                    missing_hint: None,
+                                    is_split: layer_is_split,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                         }
@@ -992,9 +1765,22 @@ impl Engine {
                             if let Some(expected) = split::expected_7z_volumes(&read_inner) {
                                 let found = family.volume_count() as u32;
                                 if expected > found {
-                                    warnings.push(format!(
+                                    let hint = family.missing_continuation_hint().or_else(|| {
+                                        Some(format!("缺少后续卷（找到 {found}/{expected} 卷）"))
+                                    });
+                                    let msg = format!(
                                         "内层分卷「{inner_name}」缺少后续卷（找到 {found}/{expected} 卷），保留外层内容"
-                                    ));
+                                    );
+                                    warnings.push(msg.clone());
+                                    nested_stop = Some(NestedStopInfo {
+                                        consumed_delta: nested_depth - 1,
+                                        cause: "missing_volume".into(),
+                                        reason: msg,
+                                        missing_hint: hint,
+                                        is_split: true,
+                                        expected_first_name: None,
+                                    });
+                                    integrity_issues = true;
                                     break;
                                 }
                             }
@@ -1028,16 +1814,36 @@ impl Engine {
                                     id,
                                     tried: decrypt_tried,
                                 });
-                                warnings.push(format!(
+                                let msg = format!(
                                     "内层 Paranoia 归档「{inner_name}」密码被拒绝（已尝试 {decrypt_tried} 个候选），保留外层内容"
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "needs_password".into(),
+                                    reason: msg,
+                                    missing_hint: None,
+                                    is_split: false,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                             Err(e) => {
-                                warnings.push(format!(
+                                let msg = format!(
                                     "内层 Paranoia 归档「{inner_name}」解密失败：{}，保留外层内容",
                                     e.message()
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "extract_failed".into(),
+                                    reason: msg,
+                                    missing_hint: None,
+                                    is_split: false,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                         }
@@ -1050,17 +1856,37 @@ impl Engine {
                         Ok(v) => v,
                         Err(UpError::Cancelled) => bail!(TaskStatus::Cancelled, "已取消"),
                         Err(e) => {
-                            warnings.push(format!(
+                            let msg = format!(
                                 "内层归档「{inner_name}」密码检测失败：{e}，保留外层内容"
-                            ));
+                            );
+                            warnings.push(msg.clone());
+                            nested_stop = Some(NestedStopInfo {
+                                consumed_delta: nested_depth - 1,
+                                cause: "extract_failed".into(),
+                                reason: msg,
+                                missing_hint: None,
+                                is_split: layer_is_split,
+                                expected_first_name: None,
+                            });
+                            integrity_issues = true;
                             break;
                         }
                     };
                     let Some(hit) = found else {
                         emit(TaskEvent::TaskPasswordMissing { id, tried });
-                        warnings.push(format!(
+                        let msg = format!(
                             "内层归档「{inner_name}」需要密码（已试 {tried} 个候选），保留外层内容"
-                        ));
+                        );
+                        warnings.push(msg.clone());
+                        nested_stop = Some(NestedStopInfo {
+                            consumed_delta: nested_depth - 1,
+                            cause: "needs_password".into(),
+                            reason: msg,
+                            missing_hint: None,
+                            is_split: layer_is_split,
+                            expected_first_name: None,
+                        });
+                        integrity_issues = true;
                         break;
                     };
                     inner_hit = Some(hit);
@@ -1072,9 +1898,22 @@ impl Engine {
                         if let Some(expected) = split::expected_7z_volumes(&read_inner) {
                             let found = family.volume_count() as u32;
                             if expected > found {
-                                warnings.push(format!(
+                                let hint = family.missing_continuation_hint().or_else(|| {
+                                    Some(format!("缺少后续卷（找到 {found}/{expected} 卷）"))
+                                });
+                                let msg = format!(
                                     "内层分卷「{inner_name}」缺少后续卷（找到 {found}/{expected} 卷），保留外层内容"
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "missing_volume".into(),
+                                    reason: msg,
+                                    missing_hint: hint,
+                                    is_split: true,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                         }
@@ -1083,19 +1922,32 @@ impl Engine {
 
                 let sub = staging.join(format!("{}{}", crate::TMP_PREFIX, Uuid::new_v4().simple()));
                 if let Err(e) = fs::create_dir_all(&sub) {
-                    warnings.push(format!(
+                    let msg = format!(
                         "无法创建内层暂存目录 {}：{e}，保留外层内容",
                         sub.display()
-                    ));
+                    );
+                    warnings.push(msg.clone());
+                    nested_stop = Some(NestedStopInfo {
+                        consumed_delta: nested_depth - 1,
+                        cause: "extract_failed".into(),
+                        reason: msg,
+                        missing_hint: None,
+                        is_split: layer_is_split,
+                        expected_first_name: None,
+                    });
+                    integrity_issues = true;
                     break;
                 }
                 let pool = password_candidates(cfg, &det_inner);
                 let mut inner_tried = inner_hit.as_ref().map(|h| h.tried).unwrap_or(0);
+                let inner_expected_total =
+                    (det_inner.total_uncompressed > 0).then_some(det_inner.total_uncompressed);
                 let extract_res = self
                     .extract_with_password_retry(
                         id,
                         &read_inner,
                         &sub,
+                        inner_expected_total,
                         inner_hit.clone(),
                         &pool,
                         &mut inner_tried,
@@ -1105,11 +1957,19 @@ impl Engine {
                     )
                     .await;
                 match extract_res {
-                    Ok(hit) => {
+                    Ok((hit, extract_stats)) => {
                         if let Some(hit) = hit {
                             if let Some(warning) = non_first_candidate_warning(&hit) {
                                 warnings.push(warning);
                             }
+                        }
+                        if extract_stats.warnings > 0 {
+                            integrity_issues = true;
+                            push_extract_warnings(
+                                &extract_stats,
+                                Some(&inner_name),
+                                &mut warnings,
+                            );
                         }
                     }
                     Err(e) => {
@@ -1117,66 +1977,157 @@ impl Engine {
                         match e {
                             UpError::Cancelled => bail!(TaskStatus::Cancelled, "已取消"),
                             UpError::PasswordRequired => {
-                                warnings.push(format!(
+                                let msg = format!(
                                     "内层归档「{inner_name}」密码被拒绝（已尝试 {inner_tried} 个候选），保留外层内容"
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "needs_password".into(),
+                                    reason: msg,
+                                    missing_hint: None,
+                                    is_split: layer_is_split,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                             other => {
                                 // Corrupt / CRC failure: keep what the outer layer
                                 // already produced instead of failing the task.
-                                warnings.push(format!(
+                                let msg = format!(
                                     "内层归档「{inner_name}」解压失败：{other}，保留外层内容"
-                                ));
+                                );
+                                warnings.push(msg.clone());
+                                nested_stop = Some(NestedStopInfo {
+                                    consumed_delta: nested_depth - 1,
+                                    cause: "extract_failed".into(),
+                                    reason: msg,
+                                    missing_hint: None,
+                                    is_split: layer_is_split,
+                                    expected_first_name: None,
+                                });
+                                integrity_issues = true;
                                 break;
                             }
                         }
                     }
                 }
 
-                scrub_staging(&sub, &mut warnings);
-                // The inner archive (or every volume of the family) is replaced by
-                // its extracted contents.
-                for inner_path in &inner_paths {
-                    let _ = crate::util::remove_path(inner_path);
+                if scrub_staging(&sub, &mut warnings) > 0 {
+                    integrity_issues = true;
                 }
-                let mut moved = 0usize;
-                let mut move_failed = false;
-                if let Ok(rd) = fs::read_dir(&sub) {
-                    for e in rd.flatten() {
-                        let dst = staging.join(e.file_name());
-                        if let Err(err) = crate::util::move_path(&e.path(), &dst) {
-                            warnings.push(format!("级联移动内层条目失败：{err}"));
-                            move_failed = true;
-                            break;
-                        }
-                        moved += 1;
-                    }
+                if cfg.strip_junk {
+                    let _ = layout::strip_junk_tree(&sub);
                 }
-                let _ = fs::remove_dir(&sub);
-                if move_failed {
-                    break;
-                }
-                if moved == 0 {
+                let mut sub_entries: Vec<PathBuf> = fs::read_dir(&sub)
+                    .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                    .unwrap_or_default();
+                sub_entries.sort();
+                // Verify inner extraction actually yielded content before touching outer files.
+                if sub_entries.is_empty() {
+                    let _ = remove_path(&sub);
                     warnings.push(format!(
                         "内层归档「{inner_name}」解压未产出文件，保留外层内容"
                     ));
+                    integrity_issues = true;
                     break;
                 }
+
+                // Back up outer inner archive files so a move error rolls back cleanly.
+                let backup_dir =
+                    staging.join(format!("{}prev-{}", crate::TMP_PREFIX, Uuid::new_v4().simple()));
+                if let Err(err) = fs::create_dir_all(&backup_dir) {
+                    let _ = remove_path(&sub);
+                    warnings.push(format!(
+                        "无法备份内层归档「{inner_name}」：{err}，保留外层内容"
+                    ));
+                    integrity_issues = true;
+                    break;
+                }
+                let mut backed_up: Vec<(PathBuf, PathBuf)> = Vec::new();
+                let mut backup_failed = false;
+                for inner_path in &inner_paths {
+                    let name = inner_path
+                        .file_name()
+                        .map(|n| n.to_os_string())
+                        .unwrap_or_default();
+                    let backup_path = backup_dir.join(name);
+                    if let Err(err) = crate::util::move_path(inner_path, &backup_path) {
+                        warnings.push(format!(
+                            "备份内层归档「{inner_name}」失败：{err}，保留外层内容"
+                        ));
+                        backup_failed = true;
+                        break;
+                    }
+                    backed_up.push((inner_path.clone(), backup_path));
+                }
+                if backup_failed {
+                    for (orig, bak) in backed_up.into_iter().rev() {
+                        let _ = crate::util::move_path(&bak, &orig);
+                    }
+                    let _ = remove_path(&backup_dir);
+                    let _ = remove_path(&sub);
+                    integrity_issues = true;
+                    break;
+                }
+
+                let mut moved_pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+                let mut move_failed = false;
+                for src_entry in &sub_entries {
+                    let Some(name) = src_entry.file_name() else {
+                        continue;
+                    };
+                    let dst = staging.join(name);
+                    if let Err(err) = crate::util::move_path(src_entry, &dst) {
+                        warnings.push(format!(
+                            "级联移动内层条目失败：{err}，已恢复外层内容"
+                        ));
+                        move_failed = true;
+                        break;
+                    }
+                    moved_pairs.push((src_entry.clone(), dst));
+                }
+                if move_failed || moved_pairs.is_empty() {
+                    for (orig_sub, landed_dst) in moved_pairs.into_iter().rev() {
+                        let _ = crate::util::move_path(&landed_dst, &orig_sub);
+                    }
+                    for (orig, bak) in backed_up.into_iter().rev() {
+                        let _ = crate::util::move_path(&bak, &orig);
+                    }
+                    let _ = remove_path(&backup_dir);
+                    let _ = remove_path(&sub);
+                    integrity_issues = true;
+                    break;
+                }
+                let _ = remove_path(&backup_dir);
+                let _ = remove_path(&sub);
                 det.notes
                     .push(format!("级联解包（第 {nested_depth} 层）：{inner_name}"));
             }
 
             if nested_depth > 0 {
-                scrub_staging(&staging, &mut warnings);
+                if scrub_staging(&staging, &mut warnings) > 0 {
+                    integrity_issues = true;
+                }
                 // The outer pass already honours cfg.strip_junk; inner layers
                 // must not reintroduce the junk that --no-strip-junk keeps.
                 if cfg.strip_junk {
                     let _ = layout::strip_junk_tree(&staging);
                 }
                 items = fs::read_dir(&staging)
-                    .map(|rd| rd.flatten().map(|e| e.path()).collect())
+                    .map(|rd| {
+                        rd.flatten()
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                !p.file_name()
+                                    .map(|n| n.to_string_lossy().starts_with(crate::TMP_PREFIX))
+                                    .unwrap_or(false)
+                            })
+                            .collect()
+                    })
                     .unwrap_or_default();
+                items.sort();
                 if items.is_empty() {
                     bail!(TaskStatus::Failed, "解压未产出文件");
                 }
@@ -1187,6 +2138,7 @@ impl Engine {
                     .iter()
                     .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
                     .collect();
+                out.detection = Some(det.clone());
                 emit(TaskEvent::TaskDetected {
                     id,
                     detection: det.clone(),
@@ -1196,83 +2148,458 @@ impl Engine {
             }
         }
 
-        // --- land into place --------------------------------------------------
+        // --- land into place (serialized per destination directory) -----------
         emit(TaskEvent::TaskStage {
             id,
             stage: "land".into(),
             detail: None,
         });
-        if plan.foldered {
-            if let Err(e) = fs::create_dir_all(&plan.dest_root) {
-                bail!(
-                    TaskStatus::Failed,
-                    format!("无法创建 {}：{e}", plan.dest_root.display())
-                );
-            }
+        struct LandResult {
+            stats: MoveStats,
+            actual_dest_root: PathBuf,
+            landed_outputs: Vec<PathBuf>,
+            retained_records: Vec<RetainedFileRecord>,
+            identity_warnings: Vec<String>,
+            identity_incomplete: bool,
+            error: Option<UpError>,
         }
         // Moving/cleaning trees is blocking filesystem work; keep it off the
         // async worker so detection and progress stays responsive.
         let land = {
             let items = items;
+            let parent_dir = plan.parent.clone();
             let dest_root = plan.dest_root.clone();
+            let foldered = plan.foldered;
             let conflict = cfg.conflict;
             let cancel = cancel.clone();
-            tokio::task::spawn_blocking(move || -> crate::error::Result<MoveStats> {
-                let mut stats = MoveStats::default();
-                for item in &items {
-                    if cancel.is_cancelled() {
-                        return Err(UpError::Cancelled);
+            let archive_path = source_path.clone();
+            let batch_conflicts = Arc::clone(&self.conflicts);
+            let capture_retained = nested_stop.is_some();
+            tokio::task::spawn_blocking(move || -> crate::error::Result<LandResult> {
+                let conflict_ctx = LandConflictCtx {
+                    task_id: id,
+                    archive_path: &archive_path,
+                    batch: &batch_conflicts,
+                    cancel: &cancel,
+                };
+                layout::with_land_locks(&[parent_dir.as_path(), dest_root.as_path()], || {
+                    let mut stats = MoveStats::default();
+                    let mut landed_outputs: Vec<PathBuf> = Vec::new();
+                    let mut actual_dest_root = dest_root.clone();
+                    let mut created_folder = false;
+                    let mut land_err: Option<UpError> = None;
+
+                    if foldered {
+                        match fs::symlink_metadata(&dest_root).ok() {
+                            Some(meta) if !meta.is_dir() => {
+                                let chosen = if conflict == ConflictPolicy::Ask {
+                                    let incoming_bytes: u64 =
+                                        items.iter().map(|i| crate::util::count_tree(i).1).sum();
+                                    batch_conflicts.resolve(
+                                        id,
+                                        &archive_path,
+                                        &dest_root,
+                                        ConflictKind::DirVsFile,
+                                        incoming_bytes,
+                                        None,
+                                        meta.len(),
+                                        layout::file_mtime_ms(&meta),
+                                        &cancel,
+                                    )
+                                } else {
+                                    match conflict {
+                                        ConflictPolicy::Rename => ConflictAction::Rename,
+                                        ConflictPolicy::Skip => ConflictAction::Skip,
+                                        _ => ConflictAction::Overwrite,
+                                    }
+                                };
+                                match chosen {
+                                    ConflictAction::Cancel => return Err(UpError::Cancelled),
+                                    ConflictAction::Rename => {
+                                        let (dir, renamed) = layout::claim_unique_dir(&dest_root)?;
+                                        actual_dest_root = dir;
+                                        created_folder = true;
+                                        if renamed {
+                                            stats.renamed += 1;
+                                        }
+                                    }
+                                    ConflictAction::Skip if conflict == ConflictPolicy::Skip => {
+                                        let mut skipped_n = 0u64;
+                                        for item in &items {
+                                            skipped_n += crate::util::count_tree(item).0.max(1);
+                                            let _ = remove_path(item);
+                                        }
+                                        stats.skipped += skipped_n.max(1);
+                                        return Ok(LandResult {
+                                            stats,
+                                            actual_dest_root,
+                                            landed_outputs,
+                                            retained_records: Vec::new(),
+                                            identity_warnings: Vec::new(),
+                                            identity_incomplete: false,
+                                            error: None,
+                                        });
+                                    }
+                                    _ => {
+                                        let mut skipped_n = 0u64;
+                                        for item in &items {
+                                            skipped_n += crate::util::count_tree(item).0.max(1);
+                                            let _ = remove_path(item);
+                                        }
+                                        stats.skipped += skipped_n.max(1);
+                                        stats.type_conflicts += 1;
+                                        stats.warnings.push(format!(
+                                            "目标已存在同名文件或链接，已保护原有数据并跳过目录：{}",
+                                            dest_root.display()
+                                        ));
+                                        return Ok(LandResult {
+                                            stats,
+                                            actual_dest_root,
+                                            landed_outputs,
+                                            retained_records: Vec::new(),
+                                            identity_warnings: Vec::new(),
+                                            identity_incomplete: false,
+                                            error: None,
+                                        });
+                                    }
+                                }
+                            }
+                            Some(_) => {
+                                if conflict == ConflictPolicy::Rename {
+                                    let (dir, renamed) = layout::claim_unique_dir(&dest_root)?;
+                                    actual_dest_root = dir;
+                                    created_folder = true;
+                                    if renamed {
+                                        stats.renamed += 1;
+                                    }
+                                }
+                            }
+                            None => {
+                                fs::create_dir_all(&dest_root).map_err(|e| UpError::Io {
+                                    path: dest_root.clone(),
+                                    source: e,
+                                })?;
+                                created_folder = true;
+                            }
+                        }
                     }
-                    let name = item
-                        .file_name()
-                        .map(|n| n.to_os_string())
-                        .unwrap_or_default();
-                    let target = dest_root.join(&name);
-                    let (st, _landed) =
-                        layout::move_with_policy_landing(item, &target, conflict, true)?;
-                    stats.merge_public(st);
-                }
-                Ok(stats)
+
+                    for item in &items {
+                        if cancel.is_cancelled() {
+                            land_err = Some(UpError::Cancelled);
+                            break;
+                        }
+                        let item_is_dir = fs::symlink_metadata(item)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false);
+                        let name = item
+                            .file_name()
+                            .map(|n| n.to_os_string())
+                            .unwrap_or_default();
+                        let target = actual_dest_root.join(&name);
+                        let files_before = stats.files;
+                        let skipped_before = stats.skipped;
+                        let tc_before = stats.type_conflicts;
+                        let written_before = stats.written.len();
+                        match layout::move_with_policy_accum_with_capture(
+                            item,
+                            &target,
+                            conflict,
+                            true,
+                            Some(&conflict_ctx),
+                            capture_retained,
+                            &mut stats,
+                        ) {
+                            Ok(landed) => {
+                                let wrote_files = stats.files > files_before;
+                                let skipped_delta = stats.skipped - skipped_before;
+                                let tc_delta = stats.type_conflicts - tc_before;
+                                let wrote_item = wrote_files
+                                    || (item_is_dir
+                                        && skipped_delta == 0
+                                        && tc_delta == 0
+                                        && path_exists_no_follow(&landed));
+                                if wrote_item && !landed_outputs.contains(&landed) {
+                                    landed_outputs.push(landed);
+                                }
+                            }
+                            Err(err) => {
+                                for w in &stats.written[written_before..] {
+                                    if !w.is_dir && !landed_outputs.contains(&w.path) {
+                                        landed_outputs.push(w.path.clone());
+                                    }
+                                }
+                                land_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    if foldered && created_folder && stats.files == 0 && landed_outputs.is_empty() {
+                        if let Ok(mut rd) = fs::read_dir(&actual_dest_root) {
+                            if rd.next().is_none() {
+                                let _ = fs::remove_dir(&actual_dest_root);
+                            }
+                        }
+                    }
+                    let mut retained_records: Vec<RetainedFileRecord> = Vec::new();
+                    let mut identity_warnings: Vec<String> = Vec::new();
+                    let mut identity_incomplete = false;
+                    if capture_retained && land_err.is_none() && stats.files > 0 {
+                        let mut seen_retained: HashSet<PathBuf> = HashSet::new();
+                        for w in &stats.written {
+                            if w.is_dir {
+                                continue;
+                            }
+                            let key = normalize_path_key(&w.path);
+                            if !seen_retained.insert(key) {
+                                continue;
+                            }
+                            match &w.identity {
+                                Some(id) if id.volume_id.is_some() && id.file_id.is_some() => {
+                                    retained_records.push(RetainedFileRecord {
+                                        path: w.path.clone(),
+                                        size: id.size,
+                                        sha256: id.sha256.clone(),
+                                        mtime_ms: id.mtime_ms,
+                                        volume_id: id.volume_id,
+                                        file_id: id.file_id,
+                                    });
+                                }
+                                Some(_) => {
+                                    identity_incomplete = true;
+                                    identity_warnings.push(format!(
+                                        "无法在提交时取得中间文件对象身份，已保留文件并禁止自动续解：{}",
+                                        w.path.display()
+                                    ));
+                                }
+                                None => {
+                                    identity_incomplete = true;
+                                    let detail = w
+                                        .identity_error
+                                        .as_deref()
+                                        .map(|e| format!("（{e}）"))
+                                        .unwrap_or_default();
+                                    identity_warnings.push(format!(
+                                        "记录中间文件对象身份失败，已保留文件并禁止自动续解：{}{detail}",
+                                        w.path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+
+                    Ok(LandResult {
+                        stats,
+                        actual_dest_root,
+                        landed_outputs,
+                        retained_records,
+                        identity_warnings,
+                        identity_incomplete,
+                        error: land_err,
+                    })
+                })
             })
             .await
             .unwrap_or_else(|join| {
                 Err(UpError::Other(format!("落地线程异常终止：{join}")))
             })
         };
-        let stats = match land {
+        let LandResult {
+            stats,
+            actual_dest_root,
+            landed_outputs,
+            retained_records,
+            identity_warnings,
+            identity_incomplete,
+            error: land_error,
+        } = match land {
             Ok(landed) => landed,
             Err(UpError::Cancelled) => bail!(TaskStatus::Cancelled, "已取消"),
             Err(e) => bail!(TaskStatus::Failed, e.to_string()),
         };
-        if plan.foldered {
-            if let Ok(mut rd) = fs::read_dir(&plan.dest_root) {
-                if rd.next().is_none() {
-                    let _ = fs::remove_dir(&plan.dest_root);
-                }
-            }
-        }
 
-        // --- record the fingerprint (only when skipping is enabled) ----------
-        // With skip_processed off (the default) nothing is recorded, so a manual
-        // run can never make a later run silently skip the same archive.
-        if cfg.skip_processed && !fp.is_empty() {
-            self.processed_lock()
-                .insert(&fp, &plan.dest_root, "success");
+        warnings.extend(stats.warnings);
+        warnings.extend(identity_warnings);
+        if stats.type_conflicts > 0 || stats.skipped > 0 || land_error.is_some() {
+            integrity_issues = true;
         }
-
         if let Some(hit) = &chosen {
             out.password_source = Some(hit.source.clone());
             if let Some(warning) = non_first_candidate_warning(hit) {
                 warnings.push(warning);
             }
         }
-        out.warnings = warnings;
-        out.status = Some(TaskStatus::Success);
+
+        out.dest = if path_exists_no_follow(&actual_dest_root)
+            && (!landed_outputs.is_empty() || stats.files > 0)
+        {
+            Some(actual_dest_root.clone())
+        } else {
+            None
+        };
+        out.outputs = landed_outputs.clone();
         out.files = stats.files as usize;
         out.bytes = stats.bytes;
-        if stats.skipped > 0 {
-            out.reason = Some(format!("保留 {} 个已存在条目", stats.skipped));
+        out.skipped_files = stats.skipped as usize;
+        out.renamed_items = stats.renamed as usize;
+        out.integrity_issues = integrity_issues;
+
+        // Preserve committed write counts, bytes, and paths on failure or cancel.
+        if let Some(err) = land_error {
+            match err {
+                UpError::Cancelled => {
+                    out.status = Some(TaskStatus::Cancelled);
+                    out.reason = Some(if stats.files > 0 {
+                        format!("已取消（取消前已写入 {} 项）", stats.files)
+                    } else {
+                        "已取消".to_string()
+                    });
+                }
+                other => {
+                    out.status = Some(TaskStatus::Failed);
+                    out.reason = Some(if stats.files > 0 {
+                        format!("{other}（失败前已写入 {} 项）", stats.files)
+                    } else {
+                        other.to_string()
+                    });
+                }
+            }
+            out.warnings = warnings;
+            out.elapsed_ms = started.elapsed().as_millis() as u64;
+            return out;
         }
+
+        if let Some(stop) = nested_stop {
+            if stats.files > 0 && !landed_outputs.is_empty() {
+                if identity_incomplete || retained_records.is_empty() {
+                    integrity_issues = true;
+                    warnings.push(
+                        "部分中间文件无法可靠核实归属身份，已保留现有文件并拒绝建立可执行的续解记录，请从原始压缩包重新开始"
+                            .to_string(),
+                    );
+                } else {
+                    let retained_files = retained_records;
+                    let resume_entry = if let Some(first_name) = &stop.expected_first_name {
+                        actual_dest_root.join(first_name)
+                    } else {
+                        split::family_from_entries_any(&landed_outputs)
+                            .and_then(|fam| {
+                                if fam.missing_first() {
+                                    Some(actual_dest_root.join(fam.expected_first_name()))
+                                } else {
+                                    fam.representative_path().map(Path::to_path_buf)
+                                }
+                            })
+                            .unwrap_or_else(|| landed_outputs[0].clone())
+                    };
+                    let consumed_depth = base_consumed_depth + stop.consumed_delta;
+                    let max_depth =
+                        original_max_depth.unwrap_or_else(|| cfg.effective_max_depth());
+                    let origin_path = origin_override
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| source_path.clone());
+                    let pending = NestedPending {
+                        resume_id: Uuid::new_v4().simple().to_string(),
+                        origin_path,
+                        depth: consumed_depth + 1,
+                        consumed_depth,
+                        max_depth,
+                        layout: cfg.layout,
+                        conflict: cfg.conflict,
+                        output_root: cfg.output_root.clone(),
+                        inner_paths: landed_outputs,
+                        retained_files,
+                        is_split: stop.is_split,
+                        expected_first_name: stop.expected_first_name,
+                        resume_entry,
+                        dest_dir: actual_dest_root.clone(),
+                        reason: stop.reason,
+                        cause: stop.cause,
+                        missing_hint: stop.missing_hint,
+                    };
+                    self.record_pending_resume(&pending);
+                    out.nested_pending = Some(pending);
+                }
+            }
+        }
+
+        if stats.files == 0 && stats.skipped > 0 {
+            out.status = Some(TaskStatus::Skipped);
+            out.reason = Some(if stats.type_conflicts > 0 {
+                format!("类型冲突已保护原数据，跳过 {} 个条目", stats.skipped)
+            } else {
+                format!("保留 {} 个已存在条目", stats.skipped)
+            });
+        } else if stats.files == 0 && out.outputs.is_empty() {
+            out.status = Some(TaskStatus::Failed);
+            out.reason = Some("解压未产出文件".to_string());
+        } else if integrity_issues || stats.skipped > 0 {
+            out.status = Some(TaskStatus::PartialSuccess);
+            out.reason = Some(if stats.skipped > 0 && stats.type_conflicts > 0 {
+                format!(
+                    "写入 {} 项，因类型冲突跳过 {} 项（已保护原数据）",
+                    stats.files, stats.skipped
+                )
+            } else if stats.skipped > 0 {
+                format!("写入 {} 项，保留 {} 个已存在条目", stats.files, stats.skipped)
+            } else if let Some(first) = warnings.iter().find(|w| !w.starts_with("使用候选密码")) {
+                first.clone()
+            } else {
+                "解压存在警告或未完成项".to_string()
+            });
+        } else {
+            out.status = Some(TaskStatus::Success);
+            if stats.renamed > 0 {
+                out.reason = Some(format!("已自动重命名 {} 个条目", stats.renamed));
+            }
+        }
+
+        // --- record the fingerprint ONLY on verified complete success ---------
+        if cfg.skip_processed
+            && !fp.is_empty()
+            && out.status == Some(TaskStatus::Success)
+            && !out.integrity_issues
+            && out.files > 0
+            && out.skipped_files == 0
+            && !out.outputs.is_empty()
+        {
+            let dest_norm = normalize_path_key(&actual_dest_root);
+            let mut entries_rel: Vec<ProcessedOutputEntry> = Vec::new();
+            let mut seen_rel: HashSet<String> = HashSet::new();
+            for w in &stats.written {
+                let Ok(rel) = w.path.strip_prefix(&actual_dest_root) else {
+                    if normalize_path_key(&w.path) == dest_norm {
+                        continue;
+                    }
+                    continue;
+                };
+                if rel.as_os_str().is_empty() {
+                    continue;
+                }
+                let rel_str = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if !rel_str.is_empty() && seen_rel.insert(rel_str.clone()) {
+                    entries_rel.push(ProcessedOutputEntry {
+                        rel_path: rel_str,
+                        kind: if w.is_dir { "dir" } else { "file" }.to_string(),
+                        size: w.size,
+                    });
+                }
+            }
+            self.processed_lock().insert_complete_with_entries(
+                &fp,
+                &actual_dest_root,
+                &plan.parent,
+                out.outputs.clone(),
+                entries_rel,
+            );
+        }
+
+        out.warnings = warnings;
         out.elapsed_ms = started.elapsed().as_millis() as u64;
         out
     }
@@ -1471,25 +2798,38 @@ impl Engine {
     }
 
     /// Extract `archive` into `dest` once, forwarding 7-Zip progress as
-    /// `TaskProgress` events (de-duplicated by percent).
+    /// `TaskProgress` events (de-duplicated by percent) with byte telemetry.
+    #[allow(clippy::too_many_arguments)]
     async fn extract_once(
         &self,
         id: u64,
         archive: &Path,
         password: Option<&str>,
         dest: &Path,
+        expected_total_bytes: Option<u64>,
         cancel: &CancelToken,
         emit: &mut (dyn FnMut(TaskEvent) + Send),
-    ) -> Result<()> {
+    ) -> Result<ExtractStats> {
         let mut last_pct: i64 = -1;
+        let mut last_measure = Instant::now() - std::time::Duration::from_secs(1);
         let mut progress = |line: &str| {
             if let Some(pct) = percent_of(line) {
                 if pct as i64 != last_pct {
                     last_pct = pct as i64;
+                    let processed_bytes = match expected_total_bytes {
+                        Some(total) => Some(((u128::from(total) * u128::from(pct)) / 100) as u64),
+                        None if last_measure.elapsed() >= std::time::Duration::from_millis(350) => {
+                            last_measure = Instant::now();
+                            Some(crate::util::count_tree(dest).1)
+                        }
+                        None => None,
+                    };
                     emit(TaskEvent::TaskProgress {
                         id,
                         percent: Some(pct),
                         line: line.trim().to_string(),
+                        processed_bytes,
+                        total_bytes: expected_total_bytes,
                     });
                 }
             }
@@ -1504,35 +2844,44 @@ impl Engine {
                 &mut progress,
             )
             .await
-            .map(|_| ())
     }
 
     /// Extract `archive` into `dest`, retrying the remaining password candidates
     /// when 7-Zip rejects the current one (contract §7.3). `first` is the
     /// candidate already accepted by `find_7z_password` (`None` when the listing
     /// needed no password); `tried` is advanced as candidates are attempted.
-    /// Returns the accepted candidate, or `None` if no password was needed at all.
+    /// Returns the accepted candidate (if any) and 7-Zip extraction stats.
+    #[allow(clippy::too_many_arguments)]
     async fn extract_with_password_retry(
         &self,
         id: u64,
         archive: &Path,
         dest: &Path,
+        expected_total_bytes: Option<u64>,
         first: Option<PasswordHit>,
         pool: &[PasswordHit],
         tried: &mut usize,
         cancel: &CancelToken,
         gate: &PauseGate,
         emit: &mut (dyn FnMut(TaskEvent) + Send),
-    ) -> Result<Option<PasswordHit>> {
+    ) -> Result<(Option<PasswordHit>, ExtractStats)> {
         if !wait_pause_or_cancel(gate, cancel).await {
             return Err(UpError::Cancelled);
         }
         let first_password = first.as_ref().map(|hit| hit.password.as_str());
         match self
-            .extract_once(id, archive, first_password, dest, cancel, emit)
+            .extract_once(
+                id,
+                archive,
+                first_password,
+                dest,
+                expected_total_bytes,
+                cancel,
+                emit,
+            )
             .await
         {
-            Ok(()) => return Ok(first),
+            Ok(stats) => return Ok((first, stats)),
             Err(UpError::Cancelled) => return Err(UpError::Cancelled),
             Err(error) if is_retryable_rejection(&error) => {}
             Err(error) => return Err(error),
@@ -1550,10 +2899,18 @@ impl Engine {
                 });
             }
             match self
-                .extract_once(id, archive, Some(&cand.password), dest, cancel, emit)
+                .extract_once(
+                    id,
+                    archive,
+                    Some(&cand.password),
+                    dest,
+                    expected_total_bytes,
+                    cancel,
+                    emit,
+                )
                 .await
             {
-                Ok(()) => {
+                Ok(stats) => {
                     emit(TaskEvent::TaskPasswordAttempt {
                         id,
                         source: cand.source.clone(),
@@ -1561,7 +2918,7 @@ impl Engine {
                         tried: cand.tried,
                     });
                     *tried = cand.tried;
-                    return Ok(Some(cand));
+                    return Ok((Some(cand), stats));
                 }
                 Err(UpError::Cancelled) => return Err(UpError::Cancelled),
                 Err(error) => {
@@ -1735,6 +3092,7 @@ impl Engine {
                             .min(100) as u8;
                         if i16::from(overall) > last_percent {
                             last_percent = i16::from(overall);
+                            let processed_b = done_bytes + volume.size * u64::from(percent) / 100;
                             emit(TaskEvent::TaskProgress {
                                 id,
                                 percent: Some(overall),
@@ -1743,6 +3101,8 @@ impl Engine {
                                     index + 1,
                                     family.volume_count()
                                 ),
+                                processed_bytes: Some(processed_b),
+                                total_bytes: Some(total_bytes),
                             });
                         }
                     };
@@ -1795,6 +3155,8 @@ impl Engine {
             id,
             percent: Some(100),
             line: "SSEFE v4 分卷解密完成".to_string(),
+            processed_bytes: Some(total_bytes),
+            total_bytes: Some(total_bytes),
         });
         let plain_first = volumes_dir.join(plain_volume_file_name(&first_volume.path));
         Ok((hit, plain_first))
@@ -1879,7 +3241,7 @@ impl Engine {
             list.archive_type.clone()
         });
         det.total_entries = list.file_count();
-        det.encrypted_entries = list.encrypted_entries().count();
+        det.encrypted_entries = list.encrypted_count();
         det.top_level = list.top_level(self.cfg.strip_junk);
         det.total_uncompressed = list.total_uncompressed();
         det.quick_entry = list
@@ -1925,11 +3287,33 @@ fn plain_volume_file_name(path: &Path) -> String {
     }
 }
 
+fn push_extract_warnings(stats: &ExtractStats, layer: Option<&str>, out: &mut Vec<String>) {
+    let prefix = layer
+        .map(|name| format!("内层「{name}」："))
+        .unwrap_or_default();
+    if stats.warning_details.is_empty() {
+        out.push(format!("{prefix}7-Zip 解压产生 {} 条警告", stats.warnings));
+        return;
+    }
+    for detail in &stats.warning_details {
+        out.push(format!("{prefix}{detail}"));
+    }
+    if stats.warnings > stats.warning_details.len() {
+        out.push(format!(
+            "{prefix}7-Zip 共产生 {} 条警告（仅显示前 {} 条）",
+            stats.warnings,
+            stats.warning_details.len()
+        ));
+    }
+}
+
 /// Reject dangerous entries a malicious archive may have created: symlinks and
 /// names that would escape the extraction root (absolute paths, `..`, Windows
 /// drive letters / UNC / alternate data streams). Offending entries are removed
 /// and reported as warnings — the rest of the task keeps going.
-fn scrub_staging(root: &Path, warnings: &mut Vec<String>) {
+/// Returns the number of flagged/removed entries.
+fn scrub_staging(root: &Path, warnings: &mut Vec<String>) -> usize {
+    let mut flagged = 0usize;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
@@ -1938,16 +3322,19 @@ fn scrub_staging(root: &Path, warnings: &mut Vec<String>) {
             let name = entry.file_name().to_string_lossy().to_string();
             let Ok(meta) = fs::symlink_metadata(&p) else {
                 warnings.push(format!("无法检查条目：{}", p.display()));
+                flagged += 1;
                 continue;
             };
             if meta.file_type().is_symlink() {
                 let _ = remove_path(&p);
                 warnings.push(format!("已删除符号链接：{}", relative_label(&p, root)));
+                flagged += 1;
                 continue;
             }
             if dangerous_component(&name) {
                 let _ = remove_path(&p);
                 warnings.push(format!("已删除越界路径条目：{}", relative_label(&p, root)));
+                flagged += 1;
                 continue;
             }
             if meta.is_dir() {
@@ -1955,6 +3342,7 @@ fn scrub_staging(root: &Path, warnings: &mut Vec<String>) {
             }
         }
     }
+    flagged
 }
 
 fn relative_label(path: &Path, root: &Path) -> String {
@@ -2754,5 +4142,1489 @@ mod tests {
         assert_eq!(std::fs::read(out_cont.join("data.bin")).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn conflict_skip_distinguishes_all_skipped_and_partial_success() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping conflict skip test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-conflict-skip-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = dir.join("src");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(out.join("pair")).unwrap();
+        std::fs::write(src.join("a.txt"), b"NEW_A").unwrap();
+        std::fs::write(src.join("b.txt"), b"NEW_B").unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", "pair.zip", "a.txt", "b.txt"])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+        let archive = src.join("pair.zip");
+
+        // Pre-populate only a.txt -> PartialSuccess (1 written, 1 skipped).
+        std::fs::write(out.join("pair").join("a.txt"), b"OLD_A").unwrap();
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            conflict: ConflictPolicy::Skip,
+            layout: LayoutPolicy::Smart,
+            jobs: 1,
+            nested: false,
+            skip_processed: true,
+            processed_path: Some(dir.join("processed.json")),
+            ..Default::default()
+        };
+        let engine = Engine::new(SevenZip::new(seven_zip.exe.clone()), cfg.clone());
+        let partial = engine
+            .process_file(
+                1,
+                &archive,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(partial.status, Some(TaskStatus::PartialSuccess));
+        assert_eq!(partial.files, 1);
+        assert_eq!(partial.skipped_files, 1);
+        assert!(partial.integrity_issues);
+        assert_eq!(engine.processed_count(), 0, "partial success must not record processed");
+        assert_eq!(std::fs::read(out.join("pair").join("a.txt")).unwrap(), b"OLD_A");
+        assert_eq!(std::fs::read(out.join("pair").join("b.txt")).unwrap(), b"NEW_B");
+
+        // Both files now exist -> Skipped (0 written, 2 skipped).
+        let skipped = engine
+            .process_file(
+                2,
+                &archive,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(skipped.status, Some(TaskStatus::Skipped));
+        assert_eq!(skipped.files, 0);
+        assert_eq!(skipped.skipped_files, 2);
+        assert_eq!(engine.processed_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn overwrite_type_conflict_e2e_preserves_dir_and_skips_processed() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping overwrite type conflict e2e");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-type-e2e-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = dir.join("src");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(out.join("mix").join("clash")).unwrap();
+        std::fs::write(out.join("mix").join("clash").join("precious.txt"), b"KEEP_ME").unwrap();
+        std::fs::write(src.join("clash"), b"FILE_PAYLOAD").unwrap();
+        std::fs::write(src.join("ok.txt"), b"OK").unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", "mix.zip", "clash", "ok.txt"])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            conflict: ConflictPolicy::Overwrite,
+            layout: LayoutPolicy::Smart,
+            jobs: 1,
+            nested: false,
+            skip_processed: true,
+            processed_path: Some(dir.join("processed.json")),
+            ..Default::default()
+        };
+        let engine = Engine::new(seven_zip, cfg);
+        let outcome = engine
+            .process_file(
+                1,
+                &src.join("mix.zip"),
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(outcome.status, Some(TaskStatus::PartialSuccess));
+        assert_eq!(outcome.files, 1);
+        assert_eq!(outcome.skipped_files, 1);
+        assert!(outcome.integrity_issues);
+        assert_eq!(engine.processed_count(), 0);
+        assert_eq!(
+            std::fs::read(out.join("mix").join("clash").join("precious.txt")).unwrap(),
+            b"KEEP_ME"
+        );
+        assert_eq!(std::fs::read(out.join("mix").join("ok.txt")).unwrap(), b"OK");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nested_cascade_updates_detection_and_outputs_and_renames() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping nested outputs test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-nested-out-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = dir.join("src");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(src.join("final.txt"), b"FINAL").unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", "inner.zip", "final.txt"])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", "outer.zip", "inner.zip"])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            conflict: ConflictPolicy::Rename,
+            layout: LayoutPolicy::Smart,
+            jobs: 1,
+            nested: true,
+            skip_processed: false,
+            processed_path: Some(dir.join("processed.json")),
+            ..Default::default()
+        };
+        let engine = Engine::new(seven_zip, cfg);
+        let first = engine
+            .process_file(
+                1,
+                &src.join("outer.zip"),
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(first.status, Some(TaskStatus::Success));
+        assert_eq!(
+            first.detection.as_ref().unwrap().top_level,
+            vec!["final.txt".to_string()],
+            "nested cascade must not leave inner.zip in detection.top_level"
+        );
+        assert_eq!(first.outputs, vec![out.join("final.txt")]);
+
+        let second = engine
+            .process_file(
+                2,
+                &src.join("outer.zip"),
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(second.status, Some(TaskStatus::Success));
+        assert_eq!(second.renamed_items, 1);
+        assert_eq!(second.outputs, vec![out.join("final (1).txt")]);
+        assert!(out.join("final (1).txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nested_missing_password_marks_partial_success_and_skips_processed() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping nested missing pw test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-nested-pw-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = dir.join("src");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(src.join("secret.txt"), b"TOP_SECRET").unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args([
+                "a",
+                "-t7z",
+                "-mx=0",
+                "-pinner-pw",
+                "-mhe=on",
+                "locked.7z",
+                "secret.txt",
+            ])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", "outer.zip", "locked.7z"])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            jobs: 1,
+            nested: true,
+            skip_processed: true,
+            processed_path: Some(dir.join("processed.json")),
+            ..Default::default()
+        };
+        let engine = Engine::new(seven_zip, cfg);
+        let outcome = engine
+            .process_file(
+                1,
+                &src.join("outer.zip"),
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(outcome.status, Some(TaskStatus::PartialSuccess));
+        assert!(outcome.integrity_issues);
+        assert_eq!(outcome.outputs, vec![out.join("locked.7z")]);
+        assert!(out.join("locked.7z").exists());
+        assert!(!out.join("secret.txt").exists());
+        assert_eq!(engine.processed_count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn processed_store_reextracts_on_deleted_output_or_changed_dir() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping processed validation e2e");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-processed-re-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src = dir.join("src");
+        let out_a = dir.join("out-a");
+        let out_b = dir.join("out-b");
+        let processed = dir.join("processed.json");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out_a).unwrap();
+        std::fs::create_dir_all(&out_b).unwrap();
+        std::fs::write(src.join("doc.txt"), b"DOC").unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", "doc.zip", "doc.txt"])
+            .current_dir(&src)
+            .status()
+            .unwrap()
+            .success());
+        let archive = src.join("doc.zip");
+
+        let make_cfg = |out: &PathBuf| RunConfig {
+            output_root: Some(out.clone()),
+            jobs: 1,
+            nested: false,
+            skip_processed: true,
+            processed_path: Some(processed.clone()),
+            ..Default::default()
+        };
+
+        // 1. Initial complete run records processed.json.
+        let engine1 = std::sync::Arc::new(Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            make_cfg(&out_a),
+        ));
+        let s1 = crate::queue::run_batch(
+            engine1,
+            vec![archive.clone()],
+            CancelToken::new(),
+            std::sync::Arc::new(PauseGate::new()),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await;
+        assert_eq!(s1.success, 1);
+        assert!(processed.exists());
+        let mtime_before = std::fs::metadata(&processed).unwrap().modified().unwrap();
+
+        // 2. Repeating in same output dir skips and does not rewrite processed.json.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let engine2 = std::sync::Arc::new(Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            make_cfg(&out_a),
+        ));
+        let s2 = crate::queue::run_batch(
+            engine2,
+            vec![archive.clone()],
+            CancelToken::new(),
+            std::sync::Arc::new(PauseGate::new()),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await;
+        assert_eq!(s2.skipped, 1);
+        let mtime_after = std::fs::metadata(&processed).unwrap().modified().unwrap();
+        assert_eq!(mtime_before, mtime_after, "clean skip must not rewrite processed.json");
+
+        // 3. Deleting landed output allows re-extraction.
+        std::fs::remove_file(out_a.join("doc.txt")).unwrap();
+        let engine3 = std::sync::Arc::new(Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            make_cfg(&out_a),
+        ));
+        let s3 = crate::queue::run_batch(
+            engine3,
+            vec![archive.clone()],
+            CancelToken::new(),
+            std::sync::Arc::new(PauseGate::new()),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await;
+        assert_eq!(s3.success, 1);
+        assert!(out_a.join("doc.txt").exists());
+
+        // 4. Changing output_root allows re-extraction.
+        let engine4 = std::sync::Arc::new(Engine::new(seven_zip, make_cfg(&out_b)));
+        let s4 = crate::queue::run_batch(
+            engine4,
+            vec![archive],
+            CancelToken::new(),
+            std::sync::Arc::new(PauseGate::new()),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await;
+        assert_eq!(s4.success, 1);
+        assert!(out_b.join("doc.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parallel_batch_same_target_has_no_conflict_loss() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping parallel same-target test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-par-land-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let mut archives = Vec::new();
+        for i in 0..4 {
+            let sub = dir.join(format!("s-{i}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            let payload = format!("archive-{i}-data");
+            std::fs::write(sub.join("same.txt"), payload.as_bytes()).unwrap();
+            let z = dir.join(format!("a-{i}.zip"));
+            assert!(std::process::Command::new(&seven_zip.exe)
+                .args(["a", "-tzip", "-mx=0", z.to_str().unwrap(), "same.txt"])
+                .current_dir(&sub)
+                .status()
+                .unwrap()
+                .success());
+            archives.push(z);
+        }
+
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            conflict: ConflictPolicy::Rename,
+            layout: LayoutPolicy::Smart,
+            jobs: 4,
+            nested: false,
+            skip_processed: false,
+            processed_path: Some(dir.join("processed.json")),
+            ..Default::default()
+        };
+        let engine = std::sync::Arc::new(Engine::new(seven_zip, cfg));
+        let captured = std::sync::Arc::new(Mutex::new(Vec::<TaskOutcome>::new()));
+        let cap_clone = captured.clone();
+        let summary = crate::queue::run_batch(
+            engine,
+            archives,
+            CancelToken::new(),
+            std::sync::Arc::new(PauseGate::new()),
+            std::sync::Arc::new(move |ev| {
+                if let TaskEvent::TaskFinished { outcome, .. } = ev {
+                    cap_clone.lock().unwrap().push(outcome);
+                }
+            }),
+        )
+        .await;
+        assert_eq!(summary.success, 4, "{summary:?}");
+        let mut contents: Vec<String> = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|o| {
+                assert_eq!(o.outputs.len(), 1, "expected 1 landed output: {:?}", o.outputs);
+                std::fs::read_to_string(&o.outputs[0]).unwrap()
+            })
+            .collect();
+        contents.sort();
+        assert_eq!(
+            contents,
+            vec!["archive-0-data", "archive-1-data", "archive-2-data", "archive-3-data"]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn nested_inner_password_preserves_intermediate_and_resumes_cleanly() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping nested resume test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-nested-resume-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work = dir.join("work");
+        let out = dir.join("out");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+
+        // Build password-protected inner 7z with header encryption.
+        std::fs::write(work.join("secret.txt"), b"INNER_PAYLOAD").unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args([
+                "a",
+                "-t7z",
+                "-pinnerpw",
+                "-mhe=on",
+                "inner.7z",
+                "secret.txt",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success());
+        let outer = dir.join("outer.zip");
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", outer.to_str().unwrap(), "inner.7z"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success());
+
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            nested: true,
+            max_depth: 5,
+            skip_processed: false,
+            processed_path: Some(dir.join("processed.json")),
+            ..Default::default()
+        };
+        let engine = Engine::new(SevenZip::new(seven_zip.exe.clone()), cfg.clone());
+        let first = engine
+            .process_file(
+                1,
+                &outer,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(first.status, Some(TaskStatus::PartialSuccess), "{first:?}");
+        let pending = first
+            .nested_pending
+            .as_ref()
+            .expect("expected nested_pending metadata");
+        assert_eq!(pending.cause, "needs_password", "{pending:?}");
+        assert!(pending.resume_entry.is_file(), "intermediate inner archive must be preserved");
+
+        // Remove outer archive to prove resume never re-extracts outer layer.
+        std::fs::remove_file(&outer).unwrap();
+
+        let mut resume_cfg = cfg;
+        resume_cfg.passwords = vec!["innerpw".into()];
+        let resume_engine = Engine::new(seven_zip, resume_cfg);
+        let resumed = resume_engine
+            .resume_nested(
+                2,
+                pending,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(resumed.status, Some(TaskStatus::Success), "{resumed:?}");
+        assert_eq!(resumed.nested_pending, None);
+        let extracted = pending.dest_dir.join("secret.txt");
+        assert!(extracted.is_file(), "expected secret.txt at {extracted:?}, outputs={:?}", resumed.outputs);
+        assert_eq!(std::fs::read(&extracted).unwrap(), b"INNER_PAYLOAD");
+        assert!(
+            !pending.resume_entry.exists(),
+            "intermediate inner archive must be removed after clean resume"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn resume_nested_missing_intermediate_returns_clear_failure() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-nested-miss-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("gone.7z");
+        let engine = Engine::new(
+            SevenZip::new(PathBuf::from("/nonexistent-7zz")),
+            RunConfig::default(),
+        );
+        let outcome = engine
+            .resume_nested_task(
+                1,
+                &missing,
+                std::slice::from_ref(&missing),
+                &dir,
+                1,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(outcome.status, Some(TaskStatus::Failed));
+        let reason = outcome.reason.unwrap_or_default();
+        assert!(
+            reason.contains("不存在") || reason.contains("失效") || reason.contains("未找到可信"),
+            "reason: {reason}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f01_inner_split_missing_first_middle_last_and_fill_resume() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping F01 test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-f01-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let vol_dir = dir.join("vol");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        let payload: Vec<u8> = b"QA-".iter().copied().cycle().take(135_000).collect();
+        std::fs::write(vol_dir.join("payload.bin"), &payload).unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-t7z", "-mx=0", "-v64k", "group.7z", "payload.bin"])
+            .current_dir(&vol_dir)
+            .status()
+            .unwrap()
+            .success());
+        let parts = [
+            vol_dir.join("group.7z.001"),
+            vol_dir.join("group.7z.002"),
+            vol_dir.join("group.7z.003"),
+        ];
+        assert!(parts.iter().all(|p| p.is_file()), "expected 3 split volumes");
+
+        let make_outer = |name: &str, idxs: &[usize]| -> PathBuf {
+            let stage = dir.join(format!("s-{name}"));
+            std::fs::create_dir_all(&stage).unwrap();
+            let mut args = vec!["a".to_string(), "-tzip".to_string(), "-mx=0".to_string()];
+            let outer = dir.join(format!("{name}.zip"));
+            args.push(outer.to_string_lossy().to_string());
+            for &i in idxs {
+                let fname = parts[i].file_name().unwrap();
+                std::fs::copy(&parts[i], stage.join(fname)).unwrap();
+                args.push(fname.to_string_lossy().to_string());
+            }
+            assert!(std::process::Command::new(&seven_zip.exe)
+                .args(&args)
+                .current_dir(&stage)
+                .status()
+                .unwrap()
+                .success());
+            outer
+        };
+
+        for (name, idxs, expected_hint) in [
+            ("missing_first", vec![1usize, 2], "group.7z.001"),
+            ("missing_middle", vec![0, 2], "group.7z.002"),
+            ("missing_last", vec![0, 1], "3 卷"),
+        ] {
+            let outer = make_outer(name, &idxs);
+            let out_dir = dir.join(format!("out-{name}"));
+            let proc_path = dir.join(format!("proc-{name}.json"));
+            let cfg = RunConfig {
+                output_root: Some(out_dir.clone()),
+                nested: true,
+                max_depth: 1,
+                skip_processed: true,
+                processed_path: Some(proc_path.clone()),
+                ..Default::default()
+            };
+            let engine = Engine::new(SevenZip::new(seven_zip.exe.clone()), cfg);
+            let res = engine
+                .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(res.status, Some(TaskStatus::PartialSuccess), "{name}: {res:?}");
+            assert!(res.integrity_issues, "{name} must set integrity_issues");
+            assert!(!proc_path.exists(), "{name} must not write processed.json");
+            let pending = res.nested_pending.as_ref().expect("expected nested_pending");
+            assert_eq!(pending.cause, "missing_volume", "{name}: {pending:?}");
+            assert!(
+                pending.missing_hint.as_deref().unwrap_or("").contains(expected_hint)
+                    || pending.reason.contains(expected_hint),
+                "{name}: hint={:?} reason={}",
+                pending.missing_hint,
+                pending.reason
+            );
+            // Supply the missing volume and verify resume completes byte-for-byte
+            // and preserves the user-added volume while deleting task-owned parts.
+            let missing_idx = [0usize, 1, 2].into_iter().find(|i| !idxs.contains(i)).unwrap();
+            let added = pending.dest_dir.join(parts[missing_idx].file_name().unwrap());
+            std::fs::copy(&parts[missing_idx], &added).unwrap();
+            let resumed = engine
+                .resume_nested(2, pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(resumed.status, Some(TaskStatus::Success), "{name} resume: {resumed:?}");
+            assert_eq!(std::fs::read(pending.dest_dir.join("payload.bin")).unwrap(), payload);
+            assert!(added.exists(), "{name}: user-added volume must be preserved");
+            for old in &pending.retained_files {
+                assert!(!old.path.exists(), "{name}: task-owned part {:?} should be cleaned", old.path);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f02_protects_swapped_inputs_and_enforces_original_max_depth() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping F02 test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-f02-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let make_zip = |name: &str, entries: &[(&str, &[u8])]| -> PathBuf {
+            let st = dir.join(format!("st-{name}"));
+            for (rel, data) in entries {
+                let p = st.join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(&p, data).unwrap();
+            }
+            let z = work.join(name);
+            assert!(std::process::Command::new(&seven_zip.exe)
+                .args(["a", "-tzip", "-mx=0", z.to_str().unwrap(), "."])
+                .current_dir(&st)
+                .status()
+                .unwrap()
+                .success());
+            z
+        };
+        // 3-layer archive: outer -> part.zip -> nested.zip -> bottom.zip -> leaf.txt
+        let bottom = make_zip("bottom.zip", &[("leaf.txt", b"layer 3")]);
+        let nested = make_zip("nested.zip", &[("bottom.zip", &std::fs::read(&bottom).unwrap())]);
+        let part = make_zip("part.zip", &[("nested.zip", &std::fs::read(&nested).unwrap())]);
+        let outer = make_zip("outer.zip", &[("part.zip", &std::fs::read(&part).unwrap())]);
+        let replacement = make_zip(
+            "replacement.zip",
+            &[("x1.txt", b"111"), ("x2.txt", b"222"), ("x3.txt", b"333")],
+        );
+        let replacement_bytes = std::fs::read(&replacement).unwrap();
+
+        let cfg = RunConfig {
+            output_root: Some(dir.join("out-depth")),
+            nested: true,
+            max_depth: 1,
+            layout: LayoutPolicy::Smart,
+            ..Default::default()
+        };
+        let engine = Engine::new(SevenZip::new(seven_zip.exe.clone()), cfg);
+        let first = engine
+            .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(first.status, Some(TaskStatus::PartialSuccess), "{first:?}");
+        let pend = first.nested_pending.as_ref().expect("expected nested_pending");
+        assert_eq!(pend.cause, "max_depth");
+        assert_eq!(pend.consumed_depth, 1);
+        assert_eq!(pend.max_depth, 1);
+
+        // Unchanged input with max_depth=1 must NOT descend into leaf.txt.
+        let blocked = engine
+            .resume_nested(2, pend, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(blocked.status, Some(TaskStatus::PartialSuccess), "{blocked:?}");
+        assert!(blocked.integrity_issues);
+        assert_eq!(blocked.files, 0);
+        assert!(!pend.dest_dir.join("leaf.txt").exists(), "max_depth=1 must not unpack leaf.txt");
+        assert!(pend.resume_entry.is_file());
+
+        // Swap the retained file with another ZIP -> must refuse and preserve swap verbatim.
+        std::fs::write(&pend.resume_entry, &replacement_bytes).unwrap();
+        let swapped = engine
+            .resume_nested(3, pend, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(swapped.status, Some(TaskStatus::Failed), "{swapped:?}");
+        assert_eq!(swapped.files, 0);
+        assert!(swapped.outputs.is_empty());
+        assert_eq!(std::fs::read(&pend.resume_entry).unwrap(), replacement_bytes);
+        assert!(!pend.dest_dir.join("x1.txt").exists());
+
+        // Same-size different-content swap must also be caught by SHA-256.
+        let mut same_size = std::fs::read(&nested).unwrap();
+        let last_idx = same_size.len() - 1;
+        same_size[last_idx] ^= 0xFF;
+        assert_eq!(same_size.len() as u64, pend.retained_files[0].size);
+        std::fs::write(&pend.resume_entry, &same_size).unwrap();
+        let same_sz_res = engine
+            .resume_nested(4, pend, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(same_sz_res.status, Some(TaskStatus::Failed), "{same_sz_res:?}");
+        assert_eq!(std::fs::read(&pend.resume_entry).unwrap(), same_size);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn f03_and_f04_partial_failure_stats_and_strict_processed_entries() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping F03/F04 test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-f03-f04-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let st = dir.join("st");
+        std::fs::create_dir_all(st.join("pkg")).unwrap();
+        std::fs::write(st.join("pkg").join("one"), b"1").unwrap();
+        std::fs::write(st.join("pkg").join("two"), b"2").unwrap();
+        let z = dir.join("pkg.zip");
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", z.to_str().unwrap(), "pkg"])
+            .current_dir(&st)
+            .status()
+            .unwrap()
+            .success());
+
+        // F04: deleting one child inside pkg/ must invalidate skip and allow re-extraction.
+        let out = dir.join("out");
+        let proc_path = dir.join("processed.json");
+        let cfg = RunConfig {
+            output_root: Some(out.clone()),
+            skip_processed: true,
+            processed_path: Some(proc_path.clone()),
+            ..Default::default()
+        };
+        let engine = Engine::new(SevenZip::new(seven_zip.exe.clone()), cfg);
+        let s1 = crate::queue::run_batch(
+            std::sync::Arc::new(engine),
+            vec![z.clone()],
+            CancelToken::new(),
+            std::sync::Arc::new(PauseGate::new()),
+            std::sync::Arc::new(|_| {}),
+        )
+        .await;
+        assert_eq!(s1.success, 1);
+        std::fs::remove_file(out.join("pkg").join("one")).unwrap();
+        let engine2 = Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            RunConfig {
+                output_root: Some(out.clone()),
+                skip_processed: true,
+                processed_path: Some(proc_path),
+                ..Default::default()
+            },
+        );
+        let s2 = engine2
+            .process_file(2, &z, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(s2.status, Some(TaskStatus::Success), "missing child must re-extract: {s2:?}");
+        // Default conflict policy is Rename, so re-extraction writes a sibling `pkg (1)` folder.
+        assert!(
+            out.join("pkg (1)").join("one").is_file() || out.join("pkg").join("one").is_file(),
+            "expected re-extracted child in {:?}",
+            s2.outputs
+        );
+
+        // F03: cancelling on the second file during Ask preserves stats for the first file.
+        let st2 = dir.join("st2");
+        let out2 = dir.join("out2");
+        std::fs::create_dir_all(&st2).unwrap();
+        std::fs::create_dir_all(&out2).unwrap();
+        std::fs::write(st2.join("a.txt"), b"AAAA").unwrap();
+        std::fs::write(st2.join("z.txt"), b"ZZZZ").unwrap();
+        std::fs::write(out2.join("z.txt"), b"OLD").unwrap();
+        let z2 = dir.join("two.zip");
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args(["a", "-tzip", "-mx=0", z2.to_str().unwrap(), "a.txt", "z.txt"])
+            .current_dir(&st2)
+            .status()
+            .unwrap()
+            .success());
+        let cancel_engine = Engine::new(
+            seven_zip,
+            RunConfig {
+                output_root: Some(out2.clone()),
+                layout: LayoutPolicy::Direct,
+                conflict: ConflictPolicy::Ask,
+                nested: false,
+                ..Default::default()
+            },
+        )
+        .with_conflict_handler(Some(std::sync::Arc::new(|_| crate::layout::ConflictDecision {
+            action: ConflictAction::Cancel,
+            apply_to_batch: false,
+        })));
+        let res = cancel_engine
+            .process_file(3, &z2, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(res.status, Some(TaskStatus::Cancelled));
+        assert_eq!(res.files, 1, "must report committed a.txt on cancel: {res:?}");
+        assert_eq!(res.bytes, 4);
+        assert_eq!(res.outputs.len(), 1);
+        assert!(res.integrity_issues);
+        assert_eq!(std::fs::read(out2.join("a.txt")).unwrap(), b"AAAA");
+        assert_eq!(std::fs::read(out2.join("z.txt")).unwrap(), b"OLD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_three_vol_nested_zip(sz_exe: &Path, dir: &Path) -> (PathBuf, PathBuf, Vec<u8>) {
+        let src_dir = dir.join("src");
+        let vol_dir = dir.join("vol");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&vol_dir).unwrap();
+        let payload: Vec<u8> = (0..135_000usize).map(|i| ((i * 37 + 13) % 251) as u8).collect();
+        std::fs::write(src_dir.join("payload.bin"), &payload).unwrap();
+        assert!(std::process::Command::new(sz_exe)
+            .args([
+                "a",
+                "-t7z",
+                "-mx=0",
+                "-v50000b",
+                vol_dir.join("group.7z").to_str().unwrap(),
+                "payload.bin",
+            ])
+            .current_dir(&src_dir)
+            .status()
+            .unwrap()
+            .success());
+        assert!(vol_dir.join("group.7z.001").is_file());
+        assert!(vol_dir.join("group.7z.002").is_file());
+        assert!(vol_dir.join("group.7z.003").is_file());
+        let outer = dir.join("missing_last.zip");
+        assert!(std::process::Command::new(sz_exe)
+            .args([
+                "a",
+                "-tzip",
+                "-mx=0",
+                outer.to_str().unwrap(),
+                "group.7z.001",
+                "group.7z.002",
+            ])
+            .current_dir(&vol_dir)
+            .status()
+            .unwrap()
+            .success());
+        (outer, vol_dir, payload)
+    }
+
+    #[tokio::test]
+    async fn r01_handle_identity_protects_same_byte_swaps_locks_and_user_volumes() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("anyzip-r01-{}-{stamp}", std::process::id()));
+        let (outer, vol_dir, payload) = make_three_vol_nested_zip(&seven_zip.exe, &root);
+
+        let make_cfg = |out: &Path, conflict: ConflictPolicy| RunConfig {
+            output_root: Some(out.to_path_buf()),
+            max_depth: 2,
+            layout: LayoutPolicy::Smart,
+            conflict,
+            nested: true,
+            ..Default::default()
+        };
+
+        // 1. Untouched control: original .001/.002 deleted, user-added .003 retained, payload matches.
+        {
+            let out = root.join("untouched");
+            let engine = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                make_cfg(&out, ConflictPolicy::Rename),
+            );
+            let initial = engine
+                .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            let pending = initial.nested_pending.expect("nested_pending expected");
+            assert_eq!(pending.retained_files.len(), 2);
+            assert!(pending
+                .retained_files
+                .iter()
+                .all(|r| r.volume_id.is_some() && r.file_id.is_some()));
+            let fill = pending.dest_dir.join("group.7z.003");
+            std::fs::copy(vol_dir.join("group.7z.003"), &fill).unwrap();
+            let resumed = engine
+                .resume_nested(2, &pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(resumed.status, Some(TaskStatus::Success), "{resumed:?}");
+            assert!(!pending.dest_dir.join("group.7z.001").exists());
+            assert!(!pending.dest_dir.join("group.7z.002").exists());
+            assert!(fill.is_file(), "user-added .003 must be preserved");
+            assert!(resumed
+                .outputs
+                .iter()
+                .any(|p| std::fs::read(p).ok().as_deref() == Some(payload.as_slice())));
+            assert!(engine.lookup_pending_resume(&pending.resume_id).is_none());
+        }
+
+        // 2. Same-byte copy swap BEFORE resume: must reject with 0 writes and preserve both files.
+        {
+            let out = root.join("swap_before");
+            let engine = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                make_cfg(&out, ConflictPolicy::Rename),
+            );
+            let initial = engine
+                .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            let pending = initial.nested_pending.unwrap();
+            let orig = pending.dest_dir.join("group.7z.001");
+            let moved = pending.dest_dir.join("moved-orig.bak");
+            let fill = pending.dest_dir.join("group.7z.003");
+            std::fs::copy(vol_dir.join("group.7z.003"), &fill).unwrap();
+            std::fs::rename(&orig, &moved).unwrap();
+            std::fs::write(&orig, std::fs::read(&moved).unwrap()).unwrap();
+            let v = verify_nested_pending(&pending);
+            assert!(!v.valid);
+            assert_eq!(v.failure_kind, Some(NestedVerifyFailureKind::InputChanged));
+            let r = engine
+                .resume_nested(2, &pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(r.status, Some(TaskStatus::Failed));
+            assert_eq!(r.files, 0);
+            assert!(orig.is_file() && moved.is_file() && fill.is_file());
+        }
+
+        // 3. Same-byte copy swap DURING conflict callback: output succeeds, replacement kept, warning emitted.
+        {
+            let out = root.join("swap_at_land");
+            let e1 = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                make_cfg(&out, ConflictPolicy::Ask),
+            );
+            let initial = e1
+                .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            let pending = initial.nested_pending.unwrap();
+            let orig = pending.dest_dir.join("group.7z.001");
+            let moved = pending.dest_dir.join("moved-orig.bak");
+            let fill = pending.dest_dir.join("group.7z.003");
+            std::fs::copy(vol_dir.join("group.7z.003"), &fill).unwrap();
+            std::fs::write(pending.dest_dir.join("payload.bin"), b"existing").unwrap();
+            let orig_cb = orig.clone();
+            let moved_cb = moved.clone();
+            let e2 = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                make_cfg(&out, ConflictPolicy::Ask),
+            )
+            .with_conflict_handler(Some(std::sync::Arc::new(move |_| {
+                std::fs::rename(&orig_cb, &moved_cb).unwrap();
+                std::fs::write(&orig_cb, std::fs::read(&moved_cb).unwrap()).unwrap();
+                crate::layout::ConflictDecision {
+                    action: ConflictAction::Rename,
+                    apply_to_batch: false,
+                }
+            })));
+            let r = e2
+                .resume_nested(2, &pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(r.status, Some(TaskStatus::Success), "{r:?}");
+            assert!(r.files >= 1);
+            assert!(orig.is_file(), "swapped copy must NOT be deleted");
+            assert!(moved.is_file(), "moved original must remain");
+            assert!(fill.is_file(), "user-added .003 must remain");
+            assert!(
+                r.warnings.iter().any(|w| w.contains("已被替换") || w.contains("保留未删除")),
+                "expected ownership warning, got {:?}",
+                r.warnings
+            );
+        }
+
+        // 4. Windows exclusive lock during cleanup: output succeeds, locked file preserved, warning emitted.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let out = root.join("locked_cleanup");
+            let e1 = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                make_cfg(&out, ConflictPolicy::Ask),
+            );
+            let initial = e1
+                .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            let pending = initial.nested_pending.unwrap();
+            let orig = pending.dest_dir.join("group.7z.001");
+            let fill = pending.dest_dir.join("group.7z.003");
+            std::fs::copy(vol_dir.join("group.7z.003"), &fill).unwrap();
+            std::fs::write(pending.dest_dir.join("payload.bin"), b"existing").unwrap();
+            let holder: std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>> =
+                std::sync::Arc::new(std::sync::Mutex::new(None));
+            let holder_cb = std::sync::Arc::clone(&holder);
+            let orig_cb = orig.clone();
+            let e2 = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                make_cfg(&out, ConflictPolicy::Ask),
+            )
+            .with_conflict_handler(Some(std::sync::Arc::new(move |_| {
+                let locked = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&orig_cb)
+                    .unwrap();
+                *holder_cb.lock().unwrap() = Some(locked);
+                crate::layout::ConflictDecision {
+                    action: ConflictAction::Rename,
+                    apply_to_batch: false,
+                }
+            })));
+            let r = e2
+                .resume_nested(2, &pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            drop(holder);
+            assert_eq!(r.status, Some(TaskStatus::Success), "{r:?}");
+            assert!(orig.is_file(), "locked file must remain");
+            assert!(fill.is_file());
+            assert!(
+                r.warnings.iter().any(|w| w.contains("清理失败") || w.contains("保留未删除")),
+                "expected lock cleanup warning, got {:?}",
+                r.warnings
+            );
+        }
+
+        // 5. Legacy record missing OS object IDs must be rejected by verify and refused by delete.
+        {
+            let target = root.join("legacy-file.bin");
+            std::fs::write(&target, b"hello").unwrap();
+            let id = inspect_file_identity(&target).unwrap();
+            let out_del = delete_verified_file(&target, id.size, &id.sha256, None, None);
+            assert_eq!(out_del, DeleteVerifiedOutcome::UnverifiableIdentity);
+            assert!(target.is_file());
+            let bad_pending = NestedPending {
+                resume_id: "legacy-id".into(),
+                origin_path: outer.clone(),
+                depth: 2,
+                consumed_depth: 1,
+                max_depth: 2,
+                layout: LayoutPolicy::Smart,
+                conflict: ConflictPolicy::Rename,
+                output_root: Some(root.clone()),
+                inner_paths: vec![target.clone()],
+                retained_files: vec![RetainedFileRecord {
+                    path: target.clone(),
+                    size: id.size,
+                    sha256: id.sha256,
+                    mtime_ms: id.mtime_ms,
+                    volume_id: None,
+                    file_id: None,
+                }],
+                is_split: false,
+                expected_first_name: None,
+                resume_entry: target.clone(),
+                dest_dir: root.clone(),
+                reason: "legacy".into(),
+                cause: "needs_password".into(),
+                missing_hint: None,
+            };
+            let v = verify_nested_pending(&bad_pending);
+            assert!(!v.valid);
+            assert_eq!(
+                v.failure_kind,
+                Some(NestedVerifyFailureKind::UnverifiableIdentity)
+            );
+        }
+
+        // 6. Replaced by directory must never fall into recursive delete.
+        {
+            let dtarget = root.join("dir-at-file");
+            std::fs::create_dir_all(dtarget.join("nested")).unwrap();
+            std::fs::write(dtarget.join("nested/keep.txt"), b"keep").unwrap();
+            let out_del = delete_verified_file(&dtarget, 1, "00", Some(1), Some(2));
+            assert_ne!(out_del, DeleteVerifiedOutcome::Deleted);
+            assert!(dtarget.join("nested/keep.txt").is_file());
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r02_pending_resume_retains_over_256_entries_and_guards_single_flight() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("anyzip-r02-{}-{stamp}", std::process::id()));
+        let (outer, vol_dir, payload) = make_three_vol_nested_zip(&seven_zip.exe, &root);
+
+        let engine = Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            RunConfig {
+                output_root: Some(root.join("out")),
+                max_depth: 2,
+                layout: LayoutPolicy::Smart,
+                conflict: ConflictPolicy::Rename,
+                nested: true,
+                ..Default::default()
+            },
+        );
+        let base_pending = engine
+            .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await
+            .nested_pending
+            .unwrap();
+        engine.remove_pending_resume(&base_pending.resume_id);
+
+        let mut ids = Vec::new();
+        for i in 0..257usize {
+            let mut p = base_pending.clone();
+            p.resume_id = format!("live-{i}");
+            engine.record_pending_resume(&p);
+            ids.push(p.resume_id);
+        }
+        assert_eq!(engine.pending_resume_count(), 257);
+        for id in &ids {
+            assert!(engine.lookup_pending_resume(id).is_some(), "missing {id}");
+        }
+
+        // Single-flight rejects duplicate execution of an active resume_id.
+        engine
+            .in_flight_resumes
+            .lock()
+            .unwrap()
+            .insert(ids[0].clone());
+        let dup = engine
+            .resume_nested(
+                99,
+                &engine.lookup_pending_resume(&ids[0]).unwrap(),
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(dup.status, Some(TaskStatus::Failed));
+        assert_eq!(dup.files, 0);
+        assert!(engine.lookup_pending_resume(&ids[0]).is_some());
+        engine.in_flight_resumes.lock().unwrap().remove(&ids[0]);
+
+        // Cancel keeps the record alive.
+        let cancelled_tok = CancelToken::new();
+        cancelled_tok.cancel();
+        let c = engine
+            .resume_nested(
+                100,
+                &engine.lookup_pending_resume(&ids[0]).unwrap(),
+                &cancelled_tok,
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(c.status, Some(TaskStatus::Cancelled));
+        assert!(engine.lookup_pending_resume(&ids[0]).is_some());
+
+        // Real completion removes ONLY the finished ID, leaving the other 256 intact.
+        let fill = base_pending.dest_dir.join("group.7z.003");
+        std::fs::copy(vol_dir.join("group.7z.003"), &fill).unwrap();
+        let done = engine
+            .resume_nested(
+                101,
+                &engine.lookup_pending_resume(&ids[0]).unwrap(),
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(done.status, Some(TaskStatus::Success), "{done:?}");
+        assert!(done
+            .outputs
+            .iter()
+            .any(|p| std::fs::read(p).ok().as_deref() == Some(payload.as_slice())));
+        assert!(engine.lookup_pending_resume(&ids[0]).is_none());
+        assert_eq!(engine.pending_resume_count(), 256);
+
+        engine.clear_pending_resumes();
+        assert_eq!(engine.pending_resume_count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r04_premature_resume_keeps_pending_until_volume_filled() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("anyzip-r04-{}-{stamp}", std::process::id()));
+        let (_, vol_dir, payload) = make_three_vol_nested_zip(&seven_zip.exe, &root);
+        let outer = root.join("missing_first.zip");
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args([
+                "a",
+                "-tzip",
+                "-mx=0",
+                outer.to_str().unwrap(),
+                "group.7z.002",
+                "group.7z.003",
+            ])
+            .current_dir(&vol_dir)
+            .status()
+            .unwrap()
+            .success());
+
+        let engine = Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            RunConfig {
+                output_root: Some(root.join("out")),
+                max_depth: 2,
+                layout: LayoutPolicy::Smart,
+                conflict: ConflictPolicy::Skip,
+                nested: true,
+                ..Default::default()
+            },
+        );
+        let initial = engine
+            .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        let orig_pending = initial.nested_pending.expect("expected pending");
+        let orig_id = orig_pending.resume_id.clone();
+
+        // Three premature resumes before filling .001 must NOT drop the record or write files.
+        let mut cur = orig_pending.clone();
+        for _ in 0..3 {
+            let premature = engine
+                .resume_nested(2, &cur, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(premature.status, Some(TaskStatus::PartialSuccess));
+            assert_eq!(premature.files, 0);
+            let kept = premature
+                .nested_pending
+                .expect("must keep nested_pending on missing volume");
+            assert_eq!(kept.resume_id, orig_id);
+            assert!(engine.lookup_pending_resume(&orig_id).is_some());
+            cur = kept;
+        }
+
+        // Fill .001 -> single resume extracts exact payload from volume 1 and keeps .001.
+        let fill = cur.dest_dir.join("group.7z.001");
+        std::fs::copy(vol_dir.join("group.7z.001"), &fill).unwrap();
+        let done = engine
+            .resume_nested(3, &cur, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(done.status, Some(TaskStatus::Success), "{done:?}");
+        assert_eq!(done.path, outer);
+        assert!(done
+            .outputs
+            .iter()
+            .any(|p| std::fs::read(p).ok().as_deref() == Some(payload.as_slice())));
+        assert!(fill.is_file(), "user-added .001 must be retained");
+        assert!(!cur.dest_dir.join("group.7z.002").exists());
+        assert!(!cur.dest_dir.join("group.7z.003").exists());
+        assert!(engine.lookup_pending_resume(&orig_id).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn r01_early_swap_during_second_volume_conflict_protects_user_copy() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("anyzip-r01-early-{}-{stamp}", std::process::id()));
+        let (outer, vol_dir, payload) = make_three_vol_nested_zip(&seven_zip.exe, &root);
+        let vol2_bytes = std::fs::read(vol_dir.join("group.7z.002")).unwrap();
+        let vol3_bytes = std::fs::read(vol_dir.join("group.7z.003")).unwrap();
+
+        for (mode, action) in [
+            ("control", ConflictAction::Overwrite),
+            ("skip-old", ConflictAction::Skip),
+            ("same-copy", ConflictAction::Overwrite),
+            ("same-copy", ConflictAction::Skip),
+            ("moved", ConflictAction::Overwrite),
+            ("moved", ConflictAction::Skip),
+            ("different", ConflictAction::Overwrite),
+            ("different", ConflictAction::Skip),
+        ] {
+            let tag = format!("{mode}-{}", if action == ConflictAction::Skip { "skip" } else { "ovw" });
+            let out = root.join(&tag);
+            let folder = out.join("missing_last");
+            std::fs::create_dir_all(&folder).unwrap();
+            let v1 = folder.join("group.7z.001");
+            let v2 = folder.join("group.7z.002");
+            let v3 = folder.join("group.7z.003");
+            let bak = out.join("kept-original.sample");
+            std::fs::write(&v2, &vol2_bytes).unwrap();
+            let v2_orig_id = inspect_file_identity(&v2).unwrap();
+
+            let v1_cb = v1.clone();
+            let bak_cb = bak.clone();
+            let mode_s = mode.to_string();
+            let engine = Engine::new(
+                SevenZip::new(seven_zip.exe.clone()),
+                RunConfig {
+                    output_root: Some(out.clone()),
+                    max_depth: 2,
+                    layout: LayoutPolicy::Smart,
+                    conflict: ConflictPolicy::Ask,
+                    nested: true,
+                    ..Default::default()
+                },
+            )
+            .with_conflict_handler(Some(Arc::new(move |prompt| {
+                assert!(prompt.target_path.ends_with("group.7z.002"));
+                assert!(v1_cb.is_file(), "vol 1 must already be committed");
+                if mode_s != "control" && mode_s != "skip-old" {
+                    std::fs::rename(&v1_cb, &bak_cb).unwrap();
+                    if mode_s == "same-copy" {
+                        std::fs::copy(&bak_cb, &v1_cb).unwrap();
+                    } else if mode_s == "different" {
+                        std::fs::write(&v1_cb, b"independent user content").unwrap();
+                    }
+                }
+                crate::layout::ConflictDecision {
+                    action,
+                    apply_to_batch: false,
+                }
+            })));
+
+            let init = engine
+                .process_file(1, &outer, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            let pending = init.nested_pending.expect("pending expected");
+            assert!(
+                init.files >= 1 && init.bytes > 0,
+                "{tag}: outer stats must remain preserved"
+            );
+            if mode == "moved" && bak.is_file() && !v1.exists() {
+                std::fs::copy(&bak, &v1).unwrap();
+            }
+            std::fs::write(&v3, &vol3_bytes).unwrap();
+
+            // Skipped old .002 must never enter retained_files.
+            let retained_v2 = pending.retained_files.iter().find(|r| r.path == v2);
+            if action == ConflictAction::Skip {
+                assert!(retained_v2.is_none(), "{tag}: skipped old .002 must not be owned");
+            } else {
+                let rec = retained_v2.expect("overwritten .002 must have committed record");
+                assert_ne!(
+                    rec.file_id, v2_orig_id.file_id,
+                    "{tag}: owned .002 must bind replacement handle, not pre-existing file"
+                );
+            }
+
+            let check = verify_nested_pending(&pending);
+            let res = engine
+                .resume_nested(2, &pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+                .await;
+            assert_eq!(std::fs::read(&v3).unwrap(), vol3_bytes, "{tag}: added .003 intact");
+            match mode {
+                "control" => {
+                    assert!(check.valid, "{tag}");
+                    assert_eq!(res.status, Some(TaskStatus::Success), "{tag}: {res:?}");
+                    assert!(!v1.exists() && !v2.exists(), "{tag}: owned volumes cleaned");
+                    assert!(res
+                        .outputs
+                        .iter()
+                        .any(|p| std::fs::read(p).ok().as_deref() == Some(payload.as_slice())));
+                }
+                "skip-old" => {
+                    assert!(check.valid, "{tag}");
+                    assert_eq!(res.status, Some(TaskStatus::Success), "{tag}: {res:?}");
+                    assert!(!v1.exists(), "{tag}: owned .001 cleaned");
+                    assert!(v2.is_file(), "{tag}: skipped old .002 must remain");
+                    assert!(res
+                        .outputs
+                        .iter()
+                        .any(|p| std::fs::read(p).ok().as_deref() == Some(payload.as_slice())));
+                }
+                _ => {
+                    assert!(!check.valid, "{tag}: swap must fail precheck");
+                    assert_eq!(
+                        check.failure_kind,
+                        Some(NestedVerifyFailureKind::InputChanged),
+                        "{tag}"
+                    );
+                    assert_eq!(res.status, Some(TaskStatus::Failed), "{tag}");
+                    assert_eq!(res.files, 0, "{tag}: swap must perform zero writes");
+                    assert!(v1.is_file(), "{tag}: swapped/restored .001 must NOT be deleted");
+                    assert!(bak.is_file(), "{tag}: moved original .001 must remain");
+                    assert!(v2.is_file(), "{tag}: .002 must remain untouched on reject");
+                }
+            }
+        }
+
+        // Identity-missing retained record must never be accepted or deleted.
+        let unv_dir = root.join("unverifiable_entry");
+        std::fs::create_dir_all(&unv_dir).unwrap();
+        let unv_file = unv_dir.join("group.7z.001");
+        std::fs::write(&unv_file, b"keep-me").unwrap();
+        let unv_pending = NestedPending {
+            resume_id: "unv-1".into(),
+            origin_path: outer.clone(),
+            depth: 2,
+            consumed_depth: 1,
+            max_depth: 2,
+            layout: LayoutPolicy::Smart,
+            conflict: ConflictPolicy::Skip,
+            output_root: Some(unv_dir.clone()),
+            inner_paths: vec![unv_file.clone()],
+            retained_files: vec![RetainedFileRecord {
+                path: unv_file.clone(),
+                size: 7,
+                sha256: "00".into(),
+                mtime_ms: None,
+                volume_id: None,
+                file_id: None,
+            }],
+            is_split: false,
+            expected_first_name: None,
+            resume_entry: unv_file.clone(),
+            dest_dir: unv_dir.clone(),
+            reason: "unverifiable".into(),
+            cause: "missing_volume".into(),
+            missing_hint: None,
+        };
+        let eng_unv = Engine::new(
+            SevenZip::new(seven_zip.exe.clone()),
+            RunConfig {
+                output_root: Some(unv_dir.clone()),
+                ..Default::default()
+            },
+        );
+        let unv_res = eng_unv
+            .resume_nested(9, &unv_pending, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(unv_res.status, Some(TaskStatus::Failed));
+        assert_eq!(unv_res.files, 0);
+        assert!(unv_file.is_file());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

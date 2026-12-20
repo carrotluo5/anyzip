@@ -14,7 +14,7 @@
 //!   behaviour can be forced with `ANYZIP_7Z_PW_MODE=stdin|argv` (legacy
 //!   `UPZIP_7Z_PW_MODE` and `UNPARANOIA_7Z_PW_MODE` are still accepted).
 
-use std::collections::BTreeMap;
+use std::collections::{HashSet, VecDeque};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -33,6 +33,10 @@ pub const EXIT_ERROR: i32 = 2;
 pub const EXIT_NEEDS_PASSWORD: i32 = 255;
 
 const MAX_CAPTURE: usize = 8 * 1024 * 1024;
+const STDOUT_TAIL_LIMIT: usize = 256 * 1024;
+const STDERR_TAIL_LIMIT: usize = 512 * 1024;
+const STREAM_ENTRY_SAMPLE_LIMIT: usize = 2048;
+const MAX_WARNING_DETAILS: usize = 20;
 
 /// Windows: never open a console window for a child process. Without this a GUI
 /// build flashes a black console window every time 7z.exe is spawned.
@@ -61,6 +65,7 @@ pub struct ListEntry {
     pub packed: u64,
     pub encrypted: bool,
     pub method: String,
+    pub modified: Option<String>,
 }
 
 impl ListEntry {
@@ -80,6 +85,16 @@ pub struct ListResult {
     /// Sum of all volume sizes reported for a split container.
     pub total_physical_size: u64,
     pub entries: Vec<ListEntry>,
+    /// True when populated by [`SltParser`] with O(1) streaming aggregates.
+    pub streamed: bool,
+    pub file_entries: usize,
+    pub dir_entries: usize,
+    pub encrypted_file_count: usize,
+    pub total_uncompressed_bytes: u64,
+    pub smallest_encrypted_entry: Option<ListEntry>,
+    pub office_like: bool,
+    pub top_level_all: Vec<String>,
+    pub top_level_clean: Vec<String>,
 }
 
 pub const JUNK_NAMES: &[&str] = &[
@@ -91,6 +106,26 @@ pub const JUNK_NAMES: &[&str] = &[
     "Thumbs.db",
     "desktop.ini",
 ];
+
+fn strip_leading_dots_slashes(path: &str) -> &str {
+    let mut cur = path;
+    loop {
+        if let Some(rest) = cur.strip_prefix("./") {
+            cur = rest;
+        } else if let Some(rest) = cur.strip_prefix('/') {
+            cur = rest;
+        } else {
+            return cur;
+        }
+    }
+}
+
+fn is_office_path(norm_path: &str) -> bool {
+    norm_path == "[Content_Types].xml"
+        || norm_path == "META-INF/MANIFEST.MF"
+        || norm_path == "mimetype"
+        || norm_path.starts_with("docProps/")
+}
 
 impl ListResult {
     /// Does any real path component name OS junk? Empty components produced by
@@ -104,21 +139,29 @@ impl ListResult {
 
     /// Distinct top-level names. `strip_junk` drops `__MACOSX`, `._*`, ...
     pub fn top_level(&self, strip_junk: bool) -> Vec<String> {
+        if self.streamed {
+            return if strip_junk {
+                self.top_level_clean.clone()
+            } else {
+                self.top_level_all.clone()
+            };
+        }
         let mut set: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
         for e in &self.entries {
-            let p = e.path.trim_start_matches("./");
+            let p = strip_leading_dots_slashes(&e.path);
             if p.is_empty() {
                 continue;
             }
             if strip_junk && Self::is_junk_path(p) {
                 continue;
             }
-            let t = p.split('/').next().unwrap_or("").to_string();
+            let t = p.split('/').next().unwrap_or("");
             if t.is_empty() {
                 continue;
             }
-            if !set.contains(&t) {
-                set.push(t);
+            if seen.insert(t.to_string()) {
+                set.push(t.to_string());
             }
         }
         set
@@ -128,13 +171,27 @@ impl ListResult {
         self.entries.iter().filter(|e| e.encrypted && !e.is_dir)
     }
 
+    pub fn encrypted_count(&self) -> usize {
+        if self.streamed {
+            self.encrypted_file_count
+        } else {
+            self.encrypted_entries().count()
+        }
+    }
+
     pub fn smallest_encrypted(&self) -> Option<&ListEntry> {
+        if self.streamed {
+            return self.smallest_encrypted_entry.as_ref();
+        }
         self.encrypted_entries()
             .filter(|e| e.size > 0)
             .min_by_key(|e| e.packed.min(e.size))
     }
 
     pub fn total_uncompressed(&self) -> u64 {
+        if self.streamed {
+            return self.total_uncompressed_bytes;
+        }
         self.entries
             .iter()
             .filter(|e| !e.is_dir)
@@ -143,19 +200,21 @@ impl ListResult {
     }
 
     pub fn file_count(&self) -> usize {
+        if self.streamed {
+            return self.file_entries;
+        }
         self.entries.iter().filter(|e| !e.is_dir).count()
     }
 
     /// Does this look like an OOXML/JAR container (Office document, .jar, .apk)? Those
     /// are ZIP files but users do not want them expanded.
     pub fn looks_like_office(&self) -> bool {
-        self.entries.iter().any(|e| {
-            let p = e.path.trim_start_matches("./");
-            p == "[Content_Types].xml"
-                || p == "META-INF/MANIFEST.MF"
-                || p == "mimetype"
-                || p.starts_with("docProps/")
-        })
+        if self.streamed {
+            return self.office_like;
+        }
+        self.entries
+            .iter()
+            .any(|e| is_office_path(strip_leading_dots_slashes(&e.path)))
     }
 }
 
@@ -170,6 +229,7 @@ pub enum PwCheck {
 #[derive(Debug, Clone, Default)]
 pub struct ExtractStats {
     pub warnings: usize,
+    pub warning_details: Vec<String>,
 }
 
 /// How the archive password is handed to 7-Zip.
@@ -353,6 +413,31 @@ impl SevenZip {
         cancel: &CancelToken,
         on_line: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(i32, String, String)> {
+        self.run_inner(args, password, timeout, cancel, true, on_line)
+            .await
+    }
+
+    async fn run_streaming(
+        &self,
+        args: &[String],
+        password: Option<&str>,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+        on_line: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(i32, String, String)> {
+        self.run_inner(args, password, timeout, cancel, false, on_line)
+            .await
+    }
+
+    async fn run_inner(
+        &self,
+        args: &[String],
+        password: Option<&str>,
+        timeout: Option<Duration>,
+        cancel: &CancelToken,
+        capture_full_stdout: bool,
+        on_line: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(i32, String, String)> {
         // Argv mode: inject `-p<pw>` right after the command word. Empty
         // passwords are skipped — a bare `-p` would make 7-Zip prompt, and
         // stdin is closed in that case, so the run would fail confusingly.
@@ -404,21 +489,42 @@ impl SevenZip {
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
 
+        // Accumulate complete stderr lines before UTF-8 decoding so multi-byte
+        // characters (e.g. Chinese paths) are never split at chunk boundaries.
         let err_task = tokio::spawn(async move {
-            let mut buf = String::new();
+            let mut tail = RollingTail::new(STDERR_TAIL_LIMIT);
+            let mut pending: Vec<u8> = Vec::new();
             let mut reader = BufReader::new(stderr);
             let mut chunk = [0u8; 8192];
             loop {
                 match reader.read(&mut chunk).await {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if buf.len() < MAX_CAPTURE {
-                            buf.push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        for &b in &chunk[..n] {
+                            if b == b'\r' || b == b'\n' {
+                                if !pending.is_empty() {
+                                    let line = String::from_utf8_lossy(&pending).into_owned();
+                                    pending.clear();
+                                    tail.push_line(line);
+                                }
+                            } else {
+                                pending.push(b);
+                                // Guard against unbounded single-line stderr without newlines.
+                                if pending.len() >= STDERR_TAIL_LIMIT {
+                                    let line = String::from_utf8_lossy(&pending).into_owned();
+                                    pending.clear();
+                                    tail.push_line(line);
+                                }
+                            }
                         }
                     }
                 }
             }
-            buf
+            if !pending.is_empty() {
+                let line = String::from_utf8_lossy(&pending).into_owned();
+                tail.push_line(line);
+            }
+            tail.into_string()
         });
 
         let deadline = timeout.map(|t| tokio::time::Instant::now() + t);
@@ -430,6 +536,7 @@ impl SevenZip {
         });
 
         let mut out_buf = String::new();
+        let mut out_tail = RollingTail::new(STDOUT_TAIL_LIMIT);
         let mut pending: Vec<u8> = Vec::new();
         let mut reader = BufReader::new(stdout);
         let mut chunk = [0u8; 8192];
@@ -456,9 +563,13 @@ impl SevenZip {
                                     if !pending.is_empty() {
                                         let line = String::from_utf8_lossy(&pending).to_string();
                                         pending.clear();
-                                        if out_buf.len() < MAX_CAPTURE {
-                                            out_buf.push_str(&line);
-                                            out_buf.push('\n');
+                                        if capture_full_stdout {
+                                            if out_buf.len() < MAX_CAPTURE {
+                                                out_buf.push_str(&line);
+                                                out_buf.push('\n');
+                                            }
+                                        } else {
+                                            out_tail.push_line(line.clone());
                                         }
                                         on_line(&line);
                                     }
@@ -477,9 +588,13 @@ impl SevenZip {
         }
         if !pending.is_empty() {
             let line = String::from_utf8_lossy(&pending).to_string();
-            if out_buf.len() < MAX_CAPTURE {
-                out_buf.push_str(&line);
-                out_buf.push('\n');
+            if capture_full_stdout {
+                if out_buf.len() < MAX_CAPTURE {
+                    out_buf.push_str(&line);
+                    out_buf.push('\n');
+                }
+            } else {
+                out_tail.push_line(line.clone());
             }
             on_line(&line);
         }
@@ -497,15 +612,48 @@ impl SevenZip {
             ),
         })?;
         let err_text = err_task.await.unwrap_or_default();
-        Ok((status.code().unwrap_or(-1), out_buf, err_text))
+        let captured_out = if capture_full_stdout {
+            out_buf
+        } else {
+            out_tail.into_string()
+        };
+        Ok((status.code().unwrap_or(-1), captured_out, err_text))
     }
 
-    /// `l -slt` — authoritative detection + listing.
+    /// `l -slt` — authoritative detection + streaming listing (no 8 MiB truncation).
     pub async fn list(
         &self,
         archive: &Path,
         password: Option<&str>,
         cancel: &CancelToken,
+    ) -> Result<ListResult> {
+        self.list_with_mode(archive, password, false, cancel, &mut |_, _, _| {})
+            .await
+    }
+
+    /// Full streaming `l -slt` listing that emits every parsed entry as it arrives
+    /// (used by pre-extraction preview with live progress and cancellation).
+    pub async fn list_with_progress<F>(
+        &self,
+        archive: &Path,
+        password: Option<&str>,
+        cancel: &CancelToken,
+        mut on_entry: F,
+    ) -> Result<ListResult>
+    where
+        F: FnMut(&ListEntry, usize, u64) + Send,
+    {
+        self.list_with_mode(archive, password, true, cancel, &mut on_entry)
+            .await
+    }
+
+    async fn list_with_mode(
+        &self,
+        archive: &Path,
+        password: Option<&str>,
+        keep_all_entries: bool,
+        cancel: &CancelToken,
+        on_entry: &mut (dyn FnMut(&ListEntry, usize, u64) + Send),
     ) -> Result<ListResult> {
         let args = vec![
             "l".to_string(),
@@ -513,23 +661,38 @@ impl SevenZip {
             "-sccUTF-8".to_string(),
             archive.to_string_lossy().into_owned(),
         ];
+        let mut parser = if keep_all_entries {
+            SltParser::new_full()
+        } else {
+            SltParser::new_streaming()
+        };
+        let mut saw_wrong_password = false;
+        let mut saw_not_archive = false;
         let (code, out, err) = self
-            .run(
+            .run_streaming(
                 &args,
                 password,
                 Some(Duration::from_secs(600)),
                 cancel,
-                &mut |_| {},
+                &mut |line| {
+                    if line.contains("Wrong password") {
+                        saw_wrong_password = true;
+                    }
+                    if looks_like_not_archive(line) {
+                        saw_not_archive = true;
+                    }
+                    parser.feed_line_with_cb(line, on_entry);
+                },
             )
             .await?;
         let text = format!("{out}\n{err}");
         match code {
-            EXIT_OK | EXIT_WARNING => Ok(parse_slt(&out)),
+            EXIT_OK | EXIT_WARNING => Ok(parser.finish_with_cb(on_entry)),
             EXIT_NEEDS_PASSWORD => Err(UpError::PasswordRequired),
             EXIT_ERROR => {
-                if text.contains("Wrong password") {
+                if saw_wrong_password || text.contains("Wrong password") {
                     Err(UpError::PasswordRequired)
-                } else if looks_like_not_archive(&text) {
+                } else if saw_not_archive || looks_like_not_archive(&text) {
                     Err(UpError::NotAnArchive(archive.to_path_buf()))
                 } else {
                     Err(sevenzip_failure(&self.exe, code, &text))
@@ -539,7 +702,7 @@ impl SevenZip {
         }
     }
 
-    /// Best-effort listing of a split-volume container.
+    /// Best-effort streaming listing of a split-volume container.
     ///
     /// 7-Zip can exit with an error while still printing the split header
     /// ("Type = Split", "Volumes = N") and a partial entry list — exactly what
@@ -556,25 +719,35 @@ impl SevenZip {
             "-sccUTF-8".to_string(),
             archive.to_string_lossy().into_owned(),
         ];
+        let mut parser = SltParser::new_streaming();
+        let mut saw_split_marker = false;
         let (code, out, err) = self
-            .run(
+            .run_streaming(
                 &args,
                 None,
                 Some(Duration::from_secs(600)),
                 cancel,
-                &mut |_| {},
+                &mut |line| {
+                    if line.contains("Type = Split") {
+                        saw_split_marker = true;
+                    }
+                    parser.feed_line(line);
+                },
             )
             .await?;
         if code == EXIT_OK || code == EXIT_WARNING {
             return Ok(None);
         }
         let text = format!("{out}\n{err}");
-        if !text.contains("Type = Split") {
+        let is_split = saw_split_marker || parser.saw_split_type || text.contains("Type = Split");
+        if !is_split {
             return Ok(None);
         }
-        let mut parsed = parse_slt(&out);
-        if let Some(volumes) = header_u32(&text, "Volumes") {
-            parsed.volumes = volumes;
+        let mut parsed = parser.finish();
+        if parsed.volumes == 0 {
+            if let Some(volumes) = header_u32(&text, "Volumes") {
+                parsed.volumes = volumes;
+            }
         }
         Ok(Some(parsed))
     }
@@ -683,18 +856,56 @@ impl SevenZip {
         }
         args.push(format!("-o{}", dest.to_string_lossy()));
         args.push(archive.to_string_lossy().into_owned());
-        let (code, out, err) = self.run(&args, password, None, cancel, on_line).await?;
+        let mut warning_count = 0usize;
+        let mut warning_details: Vec<String> = Vec::new();
+        let mut saw_wrong_password = false;
+        let mut saw_not_archive = false;
+        let mut stream_line = |line: &str| {
+            if line.contains("WARNING") {
+                warning_count += 1;
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && warning_details.len() < MAX_WARNING_DETAILS
+                    && !warning_details.iter().any(|w| w == trimmed)
+                {
+                    warning_details.push(trimmed.to_string());
+                }
+            }
+            if line.contains("Wrong password") {
+                saw_wrong_password = true;
+            }
+            if looks_like_not_archive(line) {
+                saw_not_archive = true;
+            }
+            on_line(line);
+        };
+        let (code, out, err) = self
+            .run_streaming(&args, password, None, cancel, &mut stream_line)
+            .await?;
+        for line in err.lines() {
+            if line.contains("WARNING") {
+                warning_count += 1;
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && warning_details.len() < MAX_WARNING_DETAILS
+                    && !warning_details.iter().any(|w| w == trimmed)
+                {
+                    warning_details.push(trimmed.to_string());
+                }
+            }
+        }
         let text = format!("{out}\n{err}");
         match code {
-            EXIT_OK => Ok(ExtractStats { warnings: 0 }),
+            EXIT_OK => Ok(ExtractStats::default()),
             EXIT_WARNING => Ok(ExtractStats {
-                warnings: text.matches("WARNING").count().max(1),
+                warnings: warning_count.max(1),
+                warning_details,
             }),
             EXIT_NEEDS_PASSWORD => Err(UpError::PasswordRequired),
             EXIT_ERROR => {
-                if text.contains("Wrong password") {
+                if saw_wrong_password || text.contains("Wrong password") {
                     Err(UpError::PasswordRequired)
-                } else if looks_like_not_archive(&text) {
+                } else if saw_not_archive || looks_like_not_archive(&text) {
                     Err(UpError::NotAnArchive(archive.to_path_buf()))
                 } else {
                     Err(sevenzip_failure(&self.exe, code, &text))
@@ -806,14 +1017,38 @@ fn tail_chars(text: &str, limit: usize) -> String {
     format!("…{tail}")
 }
 
-fn collect_kv(block: &str, out: &mut BTreeMap<String, String>) {
-    for line in block.lines() {
-        if let Some((k, v)) = line.split_once(" = ") {
-            let k = k.trim();
-            if !k.is_empty() && !k.starts_with('-') {
-                out.insert(k.to_string(), v.trim().to_string());
+struct RollingTail {
+    lines: VecDeque<String>,
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl RollingTail {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            lines: VecDeque::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    fn push_line(&mut self, line: String) {
+        self.bytes = self.bytes.saturating_add(line.len() + 1);
+        self.lines.push_back(line);
+        while self.bytes > self.max_bytes && self.lines.len() > 1 {
+            if let Some(dropped) = self.lines.pop_front() {
+                self.bytes = self.bytes.saturating_sub(dropped.len() + 1);
             }
         }
+    }
+
+    fn into_string(self) -> String {
+        let mut out = String::with_capacity(self.bytes.min(self.max_bytes));
+        for line in self.lines {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
     }
 }
 
@@ -825,89 +1060,265 @@ fn header_u32(text: &str, key: &str) -> Option<u32> {
         .and_then(|value| value.trim().parse().ok())
 }
 
-/// Parse `l -slt` output into the archive header + entries.
-pub fn parse_slt(text: &str) -> ListResult {
-    let text = text.replace("\r\n", "\n");
-    let mut result = ListResult::default();
-
-    let (head_part, entry_part) = match text.find("----------") {
-        Some(idx) => (&text[..idx], &text[idx + "----------".len()..]),
-        None => (text.as_str(), ""),
-    };
-
-    let mut header = BTreeMap::new();
-    collect_kv(head_part, &mut header);
-    result.archive_type = header.get("Type").cloned().unwrap_or_default();
-    result.offset = header
-        .get("Offset")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    result.stub_size = header
-        .get("Embedded Stub Size")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    result.physical_size = header
-        .get("Physical Size")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    result.volumes = header
-        .get("Volumes")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    result.total_physical_size = header
-        .get("Total Physical Size")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-
-    for kv in split_entry_blocks(entry_part) {
-        let Some(raw_path) = kv.get("Path") else {
-            continue;
-        };
-        let path = raw_path.replace('\\', "/");
-        result.entries.push(ListEntry {
-            path,
-            raw_path: raw_path.clone(),
-            is_dir: kv.get("Folder").map(|v| v == "+").unwrap_or(false),
-            size: kv.get("Size").and_then(|v| v.parse().ok()).unwrap_or(0),
-            packed: kv
-                .get("Packed Size")
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            encrypted: kv.get("Encrypted").map(|v| v == "+").unwrap_or(false),
-            method: kv.get("Method").cloned().unwrap_or_default(),
-        });
-    }
-    result
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SltSection {
+    Header,
+    Entries,
 }
 
-/// Group the `-slt` entry section into per-entry key/value maps.
-///
-/// We cannot rely on blank lines between entries: 7-Zip's `-slt` output is read
-/// through a line reader that drops empty lines, so entries are separated by a
-/// bare `Path = ` line instead.
-fn split_entry_blocks(entry_part: &str) -> Vec<BTreeMap<String, String>> {
-    let mut blocks: Vec<BTreeMap<String, String>> = Vec::new();
-    let mut cur: Option<BTreeMap<String, String>> = None;
-    for line in entry_part.lines() {
-        if line.starts_with("Path =") {
-            if let Some(b) = cur.take() {
-                blocks.push(b);
-            }
-            cur = Some(BTreeMap::new());
+/// Streaming parser for `7z l -slt` output with O(1) memory aggregates.
+pub struct SltParser {
+    section: SltSection,
+    keep_all_entries: bool,
+    result: ListResult,
+    top_all_seen: HashSet<String>,
+    top_clean_seen: HashSet<String>,
+    pub saw_split_type: bool,
+    // Current entry accumulator.
+    raw_path: Option<String>,
+    folder_explicit: bool,
+    is_dir: bool,
+    attrs_dir: bool,
+    size: u64,
+    packed: u64,
+    encrypted: bool,
+    method: String,
+    modified: Option<String>,
+}
+
+impl SltParser {
+    /// Streaming mode: exact counts/sizes/top-level/smallest-encrypted, while
+    /// capping retained `entries` samples to protect memory on huge archives.
+    pub fn new_streaming() -> Self {
+        Self::with_mode(false)
+    }
+
+    /// Full mode: same exact aggregates plus every `ListEntry` retained.
+    pub fn new_full() -> Self {
+        Self::with_mode(true)
+    }
+
+    fn with_mode(keep_all_entries: bool) -> Self {
+        Self {
+            section: SltSection::Header,
+            keep_all_entries,
+            result: ListResult {
+                streamed: true,
+                ..ListResult::default()
+            },
+            top_all_seen: HashSet::new(),
+            top_clean_seen: HashSet::new(),
+            saw_split_type: false,
+            raw_path: None,
+            folder_explicit: false,
+            is_dir: false,
+            attrs_dir: false,
+            size: 0,
+            packed: 0,
+            encrypted: false,
+            method: String::new(),
+            modified: None,
         }
-        if let Some(b) = cur.as_mut() {
-            if let Some((k, v)) = line.split_once(" = ") {
-                let k = k.trim();
-                if !k.is_empty() && !k.starts_with('-') {
-                    b.insert(k.to_string(), v.trim().to_string());
+    }
+
+    fn reset_entry(&mut self, raw_path: String) {
+        self.raw_path = Some(raw_path);
+        self.folder_explicit = false;
+        self.is_dir = false;
+        self.attrs_dir = false;
+        self.size = 0;
+        self.packed = 0;
+        self.encrypted = false;
+        self.method.clear();
+        self.modified = None;
+    }
+
+    fn flush_entry_with_cb(&mut self, on_entry: &mut (dyn FnMut(&ListEntry, usize, u64) + Send)) {
+        let Some(raw_path) = self.raw_path.take() else {
+            return;
+        };
+        let is_dir = if self.folder_explicit {
+            self.is_dir
+        } else {
+            self.attrs_dir
+        };
+        let entry = ListEntry {
+            path: raw_path.replace('\\', "/"),
+            raw_path,
+            is_dir,
+            size: self.size,
+            packed: self.packed,
+            encrypted: self.encrypted,
+            method: std::mem::take(&mut self.method),
+            modified: self.modified.take(),
+        };
+        let norm = strip_leading_dots_slashes(&entry.path);
+        if !norm.is_empty() {
+            if let Some(top) = norm.split('/').next().filter(|t| !t.is_empty()) {
+                if self.top_all_seen.insert(top.to_string()) {
+                    self.result.top_level_all.push(top.to_string());
+                }
+                if !ListResult::is_junk_path(norm) && self.top_clean_seen.insert(top.to_string()) {
+                    self.result.top_level_clean.push(top.to_string());
+                }
+            }
+            if !self.result.office_like && is_office_path(norm) {
+                self.result.office_like = true;
+            }
+        }
+        if entry.is_dir {
+            self.result.dir_entries += 1;
+        } else {
+            self.result.file_entries += 1;
+            self.result.total_uncompressed_bytes = self
+                .result
+                .total_uncompressed_bytes
+                .saturating_add(entry.size);
+            if entry.encrypted {
+                self.result.encrypted_file_count += 1;
+                if entry.size > 0 {
+                    let cand_key = entry.packed.min(entry.size);
+                    let replace = match &self.result.smallest_encrypted_entry {
+                        None => true,
+                        Some(cur) => cand_key < cur.packed.min(cur.size),
+                    };
+                    if replace {
+                        self.result.smallest_encrypted_entry = Some(entry.clone());
+                    }
                 }
             }
         }
+        on_entry(
+            &entry,
+            self.result.file_entries + self.result.dir_entries,
+            self.result.total_uncompressed_bytes,
+        );
+        if self.keep_all_entries || self.result.entries.len() < STREAM_ENTRY_SAMPLE_LIMIT {
+            self.result.entries.push(entry);
+        }
     }
-    if let Some(b) = cur.take() {
-        blocks.push(b);
+
+    pub fn feed_line(&mut self, line: &str) {
+        self.feed_line_with_cb(line, &mut |_, _, _| {});
     }
-    blocks
+
+    pub fn feed_line_with_cb(
+        &mut self,
+        line: &str,
+        on_entry: &mut (dyn FnMut(&ListEntry, usize, u64) + Send),
+    ) {
+        let clean = line.trim_end_matches(&['\r', '\n'][..]);
+        if self.section == SltSection::Header {
+            if clean.len() >= 10 && clean.bytes().all(|b| b == b'-') {
+                self.section = SltSection::Entries;
+                return;
+            }
+            if let Some((k, v)) = clean.split_once(" = ") {
+                let k = k.trim();
+                let v = v.trim();
+                if k.is_empty() || k.starts_with('-') {
+                    return;
+                }
+                match k {
+                    "Type" => {
+                        if v.eq_ignore_ascii_case("Split") {
+                            self.saw_split_type = true;
+                        }
+                        self.result.archive_type = v.to_string();
+                    }
+                    "Offset" => {
+                        self.result.offset = v.parse().unwrap_or(0);
+                    }
+                    "Embedded Stub Size" => {
+                        self.result.stub_size = v.parse().unwrap_or(0);
+                    }
+                    "Physical Size" => {
+                        self.result.physical_size = v.parse().unwrap_or(0);
+                    }
+                    "Volumes" => {
+                        self.result.volumes = v.parse().unwrap_or(0);
+                    }
+                    "Total Physical Size" => {
+                        self.result.total_physical_size = v.parse().unwrap_or(0);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        // Preserve leading/trailing spaces and UTF-8 characters inside `Path = ...`.
+        if let Some(raw_path) = clean.strip_prefix("Path = ") {
+            self.flush_entry_with_cb(on_entry);
+            self.reset_entry(raw_path.to_string());
+            return;
+        }
+        if clean == "Path =" {
+            self.flush_entry_with_cb(on_entry);
+            self.reset_entry(String::new());
+            return;
+        }
+        if self.raw_path.is_none() {
+            return;
+        }
+        if let Some((k, v)) = clean.split_once(" = ") {
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() || k.starts_with('-') {
+                return;
+            }
+            match k {
+                "Folder" => {
+                    self.folder_explicit = true;
+                    self.is_dir = v == "+";
+                }
+                "Attributes" => {
+                    if v.starts_with('D') {
+                        self.attrs_dir = true;
+                    }
+                }
+                "Size" => {
+                    self.size = v.parse().unwrap_or(0);
+                }
+                "Packed Size" => {
+                    self.packed = v.parse().unwrap_or(0);
+                }
+                "Encrypted" => {
+                    self.encrypted = v == "+";
+                }
+                "Method" => {
+                    self.method = v.to_string();
+                }
+                "Modified" => {
+                    if !v.is_empty() {
+                        self.modified = Some(v.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn finish(self) -> ListResult {
+        self.finish_with_cb(&mut |_, _, _| {})
+    }
+
+    pub fn finish_with_cb(
+        mut self,
+        on_entry: &mut (dyn FnMut(&ListEntry, usize, u64) + Send),
+    ) -> ListResult {
+        self.flush_entry_with_cb(on_entry);
+        self.result
+    }
+}
+
+/// Parse `l -slt` output into the archive header + entries.
+pub fn parse_slt(text: &str) -> ListResult {
+    let mut parser = SltParser::new_full();
+    for line in text.split('\n') {
+        parser.feed_line(line);
+    }
+    parser.finish()
 }
 
 #[cfg(test)]
@@ -1022,6 +1433,7 @@ mod tests {
             packed: 1,
             encrypted: false,
             method: String::new(),
+            modified: None,
         });
         r.entries.push(ListEntry {
             path: "root/a.txt".into(),
@@ -1031,6 +1443,7 @@ mod tests {
             packed: 2,
             encrypted: false,
             method: String::new(),
+            modified: None,
         });
         assert_eq!(r.top_level(false).len(), 2);
         assert_eq!(r.top_level(true), vec!["root".to_string()]);
@@ -1112,5 +1525,94 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_slt_parser_handles_over_8mib_and_chinese_paths() {
+        let mut parser = SltParser::new_streaming();
+        for line in [
+            "7-Zip 25.01 (x64)",
+            "Listing archive: D:\\测试\\large.zip",
+            "--",
+            "Path = D:\\测试\\large.zip",
+            "Type = zip",
+            "Physical Size = 12345678",
+            "----------",
+        ] {
+            parser.feed_line(line);
+        }
+
+        let mut total_bytes = 0usize;
+        let mut expected_files = 0usize;
+        let mut expected_size = 0u64;
+        let count = 65_000usize;
+        for i in 0..count {
+            let block = [
+                format!("Path = 根目录A\\子目录\\文件_{i:05}_测试数据与长路径占位文本_ABCDEFGH.txt"),
+                "Folder = -".to_string(),
+                "Size = 100".to_string(),
+                "Packed Size = 50".to_string(),
+                "Encrypted = -".to_string(),
+                "Method = Deflate".to_string(),
+            ];
+            for l in &block {
+                total_bytes += l.len() + 1;
+                parser.feed_line(l);
+            }
+            expected_files += 1;
+            expected_size += 100;
+        }
+        assert!(
+            total_bytes > 8 * 1024 * 1024,
+            "fixture must exceed 8 MiB capture limit, got {total_bytes} bytes"
+        );
+
+        // Append extra entries strictly past the 8 MiB mark.
+        for l in [
+            "Path = 尾目录\\ 含前后空格 .txt",
+            "Folder = -",
+            "Size = 42",
+            "Packed Size = 12",
+            "Encrypted = +",
+            "Method = AES-256 Deflate",
+            "Path = 尾目录\\空目录",
+            "Attributes = D",
+            "Size = 0",
+            "Path = __MACOSX\\._ignored",
+            "Folder = -",
+            "Size = 5",
+            "Path = [Content_Types].xml",
+            "Folder = -",
+            "Size = 8",
+        ] {
+            parser.feed_line(l);
+        }
+        expected_files += 3;
+        expected_size += 42 + 5 + 8;
+
+        let res = parser.finish();
+        assert!(res.streamed);
+        assert_eq!(res.archive_type, "zip");
+        assert_eq!(res.file_count(), expected_files);
+        assert_eq!(res.dir_entries, 1);
+        assert_eq!(res.total_uncompressed(), expected_size);
+        assert_eq!(res.encrypted_count(), 1);
+        assert!(res.looks_like_office());
+        assert_eq!(
+            res.entries.len(),
+            STREAM_ENTRY_SAMPLE_LIMIT,
+            "streaming mode must bound in-memory samples"
+        );
+        let smallest = res.smallest_encrypted().expect("encrypted entry past 8 MiB");
+        assert_eq!(smallest.path, "尾目录/ 含前后空格 .txt");
+        assert_eq!(smallest.raw_path, "尾目录\\ 含前后空格 .txt");
+        assert_eq!(
+            res.top_level(true),
+            vec!["根目录A", "尾目录", "[Content_Types].xml"]
+        );
+        assert_eq!(
+            res.top_level(false),
+            vec!["根目录A", "尾目录", "__MACOSX", "[Content_Types].xml"]
+        );
     }
 }

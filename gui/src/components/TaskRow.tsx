@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Task } from "../types";
-import { isPasswordEmpty } from "../task-logic";
+import { isPasswordEmpty, primaryRevealTarget } from "../task-logic";
 import { CSS_MASK_SUPPORTED, humanBytes, kindLabel, passwordStateLabel, stageLabel, statusLabel } from "../utils";
 import {
   AlertCircleIcon,
@@ -10,32 +10,55 @@ import {
   ChevronDownIcon,
   EyeIcon,
   FolderIcon,
+  LayersIcon,
+  ListTreeIcon,
   LoaderIcon,
   LockIcon,
+  PlayIcon,
   RefreshIcon,
   SearchIcon,
   SkipIcon,
   XIcon,
 } from "./Icons";
 
+export interface InlinePwDraft {
+  value: string;
+  show: boolean;
+  remember: boolean;
+}
+
 export interface TaskRowProps {
   task: Task;
   running: boolean;
+  pwOpenControlled?: boolean;
+  pwDraft?: InlinePwDraft;
+  resumeDraft?: InlinePwDraft;
+  onPwToggle?: (key: string, open: boolean) => void;
+  onPwDraftChange?: (key: string, draft: InlinePwDraft | null) => void;
+  onResumeDraftChange?: (key: string, draft: InlinePwDraft | null) => void;
   onRetry: (path: string) => void;
   onRetryWithPassword: (path: string, password: string, remember: boolean) => void;
   onReextract: (path: string) => void;
   onReveal: (path: string) => void;
   onInspect: (path: string) => void;
+  onPreview: (path: string) => void;
   onRemove: (key: string) => void;
   onToggleWarnings: (key: string) => void;
+  onToggleVolumes: (key: string) => void;
+  onResumeNested: (task: Task, inlinePassword?: string | null, remember?: boolean) => void;
+  onContextMenu?: (e: React.MouseEvent, task: Task) => void;
 }
 
-function taskTone(task: Task): "queued" | "running" | "success" | "needs_password" | "failed" | "muted" {
+function taskTone(
+  task: Task,
+): "queued" | "running" | "success" | "partial_success" | "needs_password" | "failed" | "muted" {
   if (task.phase === "queued") return "queued";
   if (task.phase === "running") return "running";
   switch (task.status) {
     case "success":
       return "success";
+    case "partial_success":
+      return "partial_success";
     case "needs_password":
       return "needs_password";
     case "failed":
@@ -51,6 +74,8 @@ function renderStatusIcon(tone: ReturnType<typeof taskTone>) {
       return <LoaderIcon size={16} className="spin" />;
     case "success":
       return <CheckCircleIcon size={16} />;
+    case "partial_success":
+      return <AlertTriangleIcon size={16} />;
     case "needs_password":
       return <LockIcon size={15} />;
     case "failed":
@@ -65,29 +90,120 @@ function renderStatusIcon(tone: ReturnType<typeof taskTone>) {
 export const TaskRow = memo(function TaskRow({
   task,
   running,
+  pwOpenControlled,
+  pwDraft,
+  resumeDraft,
+  onPwToggle,
+  onPwDraftChange,
+  onResumeDraftChange,
   onRetry,
   onRetryWithPassword,
   onReextract,
   onReveal,
   onInspect,
+  onPreview,
   onRemove,
   onToggleWarnings,
+  onToggleVolumes,
+  onResumeNested,
+  onContextMenu,
 }: TaskRowProps) {
-  const [pwOpen, setPwOpen] = useState(false);
-  const [inlinePw, setInlinePw] = useState("");
-  const [showPw, setShowPw] = useState(false);
-  const [rememberPw, setRememberPw] = useState(false);
+  const [pwOpenLocal, setPwOpenLocal] = useState(false);
+  const [inlinePwLocal, setInlinePwLocal] = useState("");
+  const [showPwLocal, setShowPwLocal] = useState(false);
+  const [rememberPwLocal, setRememberPwLocal] = useState(false);
+  const [resumePwLocal, setResumePwLocal] = useState("");
+  const [resumeShowPwLocal, setResumeShowPwLocal] = useState(false);
+  const [resumeRememberLocal, setResumeRememberLocal] = useState(false);
   const pwInputRef = useRef<HTMLInputElement | null>(null);
+
+  const pwOpen = pwOpenControlled ?? pwOpenLocal;
+  const inlinePw = pwDraft?.value ?? inlinePwLocal;
+  const showPw = pwDraft?.show ?? showPwLocal;
+  const rememberPw = pwDraft?.remember ?? rememberPwLocal;
+
+  const resumePw = resumeDraft?.value ?? resumePwLocal;
+  const resumeShowPw = resumeDraft?.show ?? resumeShowPwLocal;
+  const resumeRemember = resumeDraft?.remember ?? resumeRememberLocal;
+
+  const setResumePw = (val: string) => {
+    if (onResumeDraftChange) {
+      onResumeDraftChange(task.key, { value: val, show: resumeShowPw, remember: resumeRemember });
+    } else {
+      setResumePwLocal(val);
+    }
+  };
+  const setResumeShowPw = (val: boolean) => {
+    if (onResumeDraftChange) {
+      onResumeDraftChange(task.key, { value: resumePw, show: val, remember: resumeRemember });
+    } else {
+      setResumeShowPwLocal(val);
+    }
+  };
+  const setResumeRemember = (val: boolean) => {
+    if (onResumeDraftChange) {
+      onResumeDraftChange(task.key, { value: resumePw, show: resumeShowPw, remember: val });
+    } else {
+      setResumeRememberLocal(val);
+    }
+  };
+  const clearResumeDraft = () => {
+    if (onResumeDraftChange) {
+      onResumeDraftChange(task.key, null);
+    }
+    setResumePwLocal("");
+    setResumeShowPwLocal(false);
+    setResumeRememberLocal(false);
+  };
+
+  const clearInlinePwDraft = () => {
+    if (onPwDraftChange) {
+      onPwDraftChange(task.key, null);
+    }
+    setInlinePwLocal("");
+    setShowPwLocal(false);
+    setRememberPwLocal(false);
+  };
+
+  const cancelInlinePw = () => {
+    clearInlinePwDraft();
+    setPwOpen(false);
+  };
+
+  const setPwOpen = (next: boolean) => {
+    if (onPwToggle) onPwToggle(task.key, next);
+    else setPwOpenLocal(next);
+  };
+  const setInlinePw = (val: string) => {
+    if (onPwDraftChange) onPwDraftChange(task.key, { value: val, show: showPw, remember: rememberPw });
+    else setInlinePwLocal(val);
+  };
+  const setShowPw = (val: boolean) => {
+    if (onPwDraftChange) onPwDraftChange(task.key, { value: inlinePw, show: val, remember: rememberPw });
+    else setShowPwLocal(val);
+  };
+  const setRememberPw = (val: boolean) => {
+    if (onPwDraftChange) onPwDraftChange(task.key, { value: inlinePw, show: showPw, remember: val });
+    else setRememberPwLocal(val);
+  };
 
   const detection = task.detection ?? null;
   const size = task.size ?? detection?.size ?? null;
   const warnings = task.warnings ?? [];
   const warningsOpen = task.warningsOpen === true && warnings.length > 0;
+  const splitGroup = task.splitGroup ?? null;
+  const volumesOpen = task.volumesOpen === true && Boolean(splitGroup && splitGroup.volumes.length > 0);
+  const nestedPending = task.phase === "done" ? (task.nestedPending ?? null) : null;
   const tone = taskTone(task);
 
   const isNeedsPassword = task.phase === "done" && task.status === "needs_password";
   const isRetryable = task.phase === "done" && (task.status === "failed" || task.status === "cancelled");
-  const isReextract = task.phase === "done" && (task.status === "success" || task.status === "skipped");
+  const isReextract =
+    task.phase === "done" &&
+    (task.status === "success" ||
+      task.status === "partial_success" ||
+      task.status === "skipped");
+  const revealTarget = task.phase === "done" ? primaryRevealTarget(task) : null;
   const showInlinePw = pwOpen && isNeedsPassword && !running;
 
   useEffect(() => {
@@ -117,7 +233,18 @@ export const TaskRow = memo(function TaskRow({
       metaParts.push(`解出 ${humanBytes(task.bytes ?? 0)}`);
       metaParts.push(`${((task.elapsed_ms ?? 0) / 1000).toFixed(2)}s`);
       if (task.reason) metaParts.push(task.reason);
+    } else if (task.status === "partial_success") {
+      metaParts.push("部分成功");
+      metaParts.push(`写入 ${task.files ?? 0} 项`);
+      if ((task.skipped_files ?? 0) > 0) {
+        metaParts.push(`跳过 ${task.skipped_files} 项`);
+      }
+      metaParts.push(`解出 ${humanBytes(task.bytes ?? 0)}`);
+      if (task.reason) metaParts.push(task.reason);
     } else if (task.status === "skipped") {
+      if ((task.skipped_files ?? 0) > 0) {
+        metaParts.push(`跳过 ${task.skipped_files} 项`);
+      }
       metaParts.push(task.reason ?? "已跳过");
     } else {
       metaParts.push(statusLabel(task.status));
@@ -129,9 +256,7 @@ export const TaskRow = memo(function TaskRow({
     if (running || isPasswordEmpty(inlinePw)) return;
     onRetryWithPassword(task.path, inlinePw, rememberPw);
     setPwOpen(false);
-    setInlinePw("");
-    setRememberPw(false);
-    setShowPw(false);
+    clearInlinePwDraft();
   }
 
   const rowStyle =
@@ -140,7 +265,10 @@ export const TaskRow = memo(function TaskRow({
       : undefined;
 
   return (
-    <div className={`task-item tone-${tone}${warningsOpen || showInlinePw ? " expanded" : ""}`}>
+    <div
+      className={`task-item tone-${tone}${warningsOpen || showInlinePw || volumesOpen || Boolean(nestedPending) ? " expanded" : ""}`}
+      onContextMenu={onContextMenu ? (e) => onContextMenu(e, task) : undefined}
+    >
       <div className="task-row" style={rowStyle}>
         <div className={`task-icon tone-${tone}`}>{renderStatusIcon(tone)}</div>
 
@@ -154,6 +282,26 @@ export const TaskRow = memo(function TaskRow({
                 {formatTag}
               </span>
             ) : null}
+            {splitGroup ? (
+              <button
+                type="button"
+                className={`split-chip${splitGroup.missingHint ? " warn" : ""}${volumesOpen ? " open" : ""}`}
+                onClick={() => onToggleVolumes(task.key)}
+                title={splitGroup.missingHint ?? "点击展开/收起分卷列表"}
+              >
+                <LayersIcon size={11} />
+                <span>
+                  {splitGroup.missingHint
+                    ? splitGroup.missingFirst
+                      ? "缺首卷"
+                      : splitGroup.expectedVolumes
+                        ? `缺卷 ${splitGroup.volumes.length}/${splitGroup.expectedVolumes}`
+                        : "缺卷"
+                    : `分卷 · ${splitGroup.volumes.length} 卷`}
+                </span>
+                <ChevronDownIcon size={11} className={volumesOpen ? "rot180" : ""} />
+              </button>
+            ) : null}
             {task.phase === "queued" && detection?.password_state === "needs_password" ? (
               <span className="task-tag warn">需密码</span>
             ) : null}
@@ -163,6 +311,9 @@ export const TaskRow = memo(function TaskRow({
             <span className="task-meta" title={metaParts.join(" · ")}>
               {metaParts.join(" · ")}
             </span>
+            {splitGroup?.missingHint ? (
+              <span className="split-missing-note">{splitGroup.missingHint}</span>
+            ) : null}
             {warnings.length > 0 ? (
               <button
                 type="button"
@@ -196,7 +347,7 @@ export const TaskRow = memo(function TaskRow({
                 type="button"
                 className="btn-pill warn"
                 disabled={running}
-                onClick={() => setPwOpen((v) => !v)}
+                onClick={() => setPwOpen(!pwOpen)}
               >
                 <LockIcon size={12} />
                 <span>{showInlinePw ? "收起" : "输密码"}</span>
@@ -215,12 +366,12 @@ export const TaskRow = memo(function TaskRow({
               </button>
             ) : null}
 
-            {task.phase === "done" && task.dest ? (
+            {revealTarget ? (
               <button
                 type="button"
                 className="btn-pill"
-                onClick={() => onReveal(task.dest ?? "")}
-                title={task.dest}
+                onClick={() => onReveal(revealTarget)}
+                title={revealTarget}
               >
                 <FolderIcon size={12} />
                 <span>定位</span>
@@ -228,6 +379,16 @@ export const TaskRow = memo(function TaskRow({
             ) : null}
 
             <div className="task-hover-actions">
+              <button
+                type="button"
+                className="icon-btn sm"
+                onClick={() => onPreview(task.path)}
+                title="解压前预览内容"
+                aria-label="预览内容"
+              >
+                <ListTreeIcon size={14} />
+              </button>
+
               {task.phase === "queued" ? (
                 <button
                   type="button"
@@ -284,13 +445,13 @@ export const TaskRow = memo(function TaskRow({
               onChange={(e) => setInlinePw(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") submitInlinePassword();
-                if (e.key === "Escape") setPwOpen(false);
+                if (e.key === "Escape") cancelInlinePw();
               }}
             />
             <button
               type="button"
               className="icon-btn sm"
-              onClick={() => setShowPw((v) => !v)}
+              onClick={() => setShowPw(!showPw)}
               title={showPw ? "隐藏密码" : "显示密码"}
               aria-label={showPw ? "隐藏密码" : "显示密码"}
             >
@@ -315,9 +476,141 @@ export const TaskRow = memo(function TaskRow({
           >
             重试解压
           </button>
-          <button type="button" className="btn-ghost sm" onClick={() => setPwOpen(false)}>
+          <button type="button" className="btn-ghost sm" onClick={cancelInlinePw}>
             取消
           </button>
+        </div>
+      ) : null}
+
+      {volumesOpen && splitGroup ? (
+        <div className="task-volumes">
+          <div className="task-volumes-head">
+            <span>
+              分卷明细（共 {splitGroup.volumes.length} 卷 · {humanBytes(splitGroup.totalBytes)}）
+            </span>
+            {splitGroup.missingHint ? (
+              <span className="warn">{splitGroup.missingHint}</span>
+            ) : null}
+          </div>
+          <ul>
+            {splitGroup.volumes.map((vol) => (
+              <li key={vol.path}>
+                <span className="vol-idx mono">#{vol.index}</span>
+                <span className="mono-ellipsis" title={vol.path}>
+                  {vol.name}
+                </span>
+                <span className="muted mono">{humanBytes(vol.size)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : null}
+
+      {nestedPending ? (
+        <div className="task-nested-resume">
+          <div className="nested-resume-head">
+            <span className="task-tag warn">第 {nestedPending.depth} 层未完成</span>
+            <span className="nested-resume-reason" title={nestedPending.reason}>
+              {nestedPending.reason}
+            </span>
+          </div>
+          {nestedPending.cause === "needs_password" ? (
+            <div className="nested-resume-controls">
+              <div className="pw-field compact">
+                <input
+                  className={"input-clean sm" + (!resumeShowPw && CSS_MASK_SUPPORTED ? " masked" : "")}
+                  type={resumeShowPw || CSS_MASK_SUPPORTED ? "text" : "password"}
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={running}
+                  placeholder="输入内层密码继续解压…"
+                  value={resumePw}
+                  onChange={(e) => setResumePw(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (!running && e.key === "Enter" && resumePw.length > 0) {
+                      onResumeNested(task, resumePw, resumeRemember);
+                      clearResumeDraft();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="icon-btn sm"
+                  disabled={running}
+                  onClick={() => setResumeShowPw(!resumeShowPw)}
+                  aria-label={resumeShowPw ? "隐藏密码" : "显示密码"}
+                >
+                  <EyeIcon off={resumeShowPw} size={13} />
+                </button>
+              </div>
+              <label className="pill-check small">
+                <input
+                  type="checkbox"
+                  disabled={running}
+                  checked={resumeRemember}
+                  onChange={(e) => setResumeRemember(e.target.checked)}
+                />
+                <span>记住</span>
+              </label>
+              <button
+                type="button"
+                className="btn-primary sm"
+                disabled={running || isPasswordEmpty(resumePw)}
+                onClick={() => {
+                  onResumeNested(task, resumePw, resumeRemember);
+                  clearResumeDraft();
+                }}
+              >
+                <PlayIcon size={11} />
+                <span>继续解压内层</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost sm"
+                disabled={running}
+                onClick={() => {
+                  clearResumeDraft();
+                  onReextract(task.path);
+                }}
+              >
+                重新开始
+              </button>
+            </div>
+          ) : (
+            <div className="nested-resume-controls">
+              {nestedPending.cause === "missing_volume" ? (
+                <button
+                  type="button"
+                  className="btn-soft sm"
+                  disabled={running}
+                  onClick={() => onReveal(nestedPending.destDir)}
+                >
+                  <FolderIcon size={12} />
+                  <span>打开中间目录补齐分卷</span>
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn-primary sm"
+                disabled={running}
+                onClick={() => onResumeNested(task, null, false)}
+              >
+                <PlayIcon size={11} />
+                <span>继续解压内层</span>
+              </button>
+              <button
+                type="button"
+                className="btn-ghost sm"
+                disabled={running}
+                onClick={() => {
+                  clearResumeDraft();
+                  onReextract(task.path);
+                }}
+              >
+                重新开始
+              </button>
+            </div>
+          )}
         </div>
       ) : null}
 

@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Archive formats that can be split into numbered volumes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -350,6 +351,81 @@ impl SplitFamily {
             .map(|(stem, _)| stem.to_string())
             .unwrap_or_else(|| self.base.clone())
     }
+
+    /// Stable logical identity scoped to the normalized parent directory so
+    /// same-named families in different folders never collide.
+    pub fn family_id(&self) -> String {
+        let dir_key = crate::util::normalize_path_key(&self.dir);
+        format!(
+            "{}|{}|{:?}|{:?}|{}",
+            dir_key.to_string_lossy(),
+            self.base.to_ascii_lowercase(),
+            self.kind,
+            self.style,
+            self.encrypted
+        )
+    }
+
+    /// Representative volume path (volume 1 when present, else lowest index on disk).
+    pub fn representative_path(&self) -> Option<&Path> {
+        self.first()
+            .or_else(|| self.volumes.first())
+            .map(|v| v.path.as_path())
+    }
+
+    /// Serializable summary for unified GUI/popup display.
+    pub fn to_group_info(&self) -> crate::types::SplitGroupInfo {
+        let expected_volumes = if !self.encrypted && self.kind == SplitKind::SevenZip {
+            self.first().and_then(|v| expected_7z_volumes(&v.path))
+        } else {
+            None
+        };
+        let missing_first = self.missing_first();
+        let missing_hint = if missing_first {
+            Some(format!("缺少首卷/主卷：{}", self.expected_first_name()))
+        } else if let Some(gap) = self.missing_continuation_hint() {
+            Some(format!("缺少后续卷：{gap}"))
+        } else if let Some(expected) = expected_volumes {
+            let found = self.volume_count() as u32;
+            if expected > found {
+                Some(format!("缺少后续卷（找到 {found}/{expected} 卷）"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let display_name = if self.encrypted {
+            format!("{}.enc", self.base)
+        } else {
+            self.base.clone()
+        };
+        let volumes = self
+            .volumes
+            .iter()
+            .map(|v| crate::types::SplitVolumeInfo {
+                index: v.index,
+                name: v
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| v.path.to_string_lossy().to_string()),
+                path: v.path.clone(),
+                size: v.size,
+            })
+            .collect();
+        crate::types::SplitGroupInfo {
+            family_id: self.family_id(),
+            display_name,
+            format: self.kind.ext().to_string(),
+            encrypted: self.encrypted,
+            volumes,
+            expected_volumes,
+            missing_first,
+            missing_hint,
+            total_bytes: self.total_bytes,
+        }
+    }
 }
 
 /// Discover the whole family that path belongs to by scanning its directory.
@@ -491,13 +567,13 @@ pub fn discover(path: &Path) -> Option<SplitFamily> {
     })
 }
 
-/// Build a family from a list of entries that all belong to one split family.
+/// Build a split family from entries that ALL belong to one split family,
+/// including incomplete families missing their first/primary volume (e.g.
+/// `[group.7z.002, group.7z.003]` or `[demo.z01]`).
 ///
-/// Used by the nested cascade: an archive may contain <stem>.7z.001 +
-/// <stem>.7z.002 (or <stem>.zip + <stem>.z01 / <stem>.rar + <stem>.r00) as
-/// separate files. Returns None when the entries are not all volumes of the same
-/// family or when the first volume is missing.
-pub fn family_from_entries(entries: &[PathBuf]) -> Option<SplitFamily> {
+/// Rejects ordinary multi-file directories, mixed families, subdirectories,
+/// symlinks, and standalone `.zip`/`.rar` files without any continuation volume.
+pub fn family_from_entries_any(entries: &[PathBuf]) -> Option<SplitFamily> {
     if entries.is_empty() {
         return None;
     }
@@ -506,14 +582,31 @@ pub fn family_from_entries(entries: &[PathBuf]) -> Option<SplitFamily> {
     let mut base = String::new();
     let mut encrypted = false;
     let mut dir: Option<PathBuf> = None;
+    let mut dir_key: Option<PathBuf> = None;
     let mut volumes: Vec<VolumeEntry> = Vec::new();
+    let mut seen_indices: HashSet<u32> = HashSet::new();
     let mut has_continuation = false;
     let mut primaries: Vec<(String, SplitKind, SplitStyle, bool, &PathBuf)> = Vec::new();
 
     for path in entries {
+        // Require regular non-symlink files; folders/links are never split volumes.
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+        }
         let name = path.file_name()?.to_str()?;
-        if dir.is_none() {
-            dir = path.parent().map(Path::to_path_buf);
+        let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let parent_key = crate::util::normalize_path_key(&parent);
+        match &dir_key {
+            None => {
+                dir = Some(parent);
+                dir_key = Some(parent_key);
+            }
+            Some(existing_key) if *existing_key != parent_key => {
+                return None;
+            }
+            _ => {}
         }
         if let Some(parsed) = parse_volume_name(name) {
             has_continuation = true;
@@ -535,11 +628,13 @@ pub fn family_from_entries(entries: &[PathBuf]) -> Option<SplitFamily> {
                 }
                 _ => return None,
             }
-            volumes.push(VolumeEntry {
-                index: parsed.index,
-                path: path.clone(),
-                size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-            });
+            if seen_indices.insert(parsed.index) {
+                volumes.push(VolumeEntry {
+                    index: parsed.index,
+                    path: path.clone(),
+                    size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                });
+            }
         } else if let Some((p_base, p_kind, p_style, p_enc)) = parse_legacy_primary(name) {
             primaries.push((p_base, p_kind, p_style, p_enc, path));
         } else {
@@ -561,15 +656,17 @@ pub fn family_from_entries(entries: &[PathBuf]) -> Option<SplitFamily> {
             return None;
         }
         base = p_base;
-        volumes.push(VolumeEntry {
-            index: 1,
-            path: path.clone(),
-            size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
-        });
+        if seen_indices.insert(1) {
+            volumes.push(VolumeEntry {
+                index: 1,
+                path: path.clone(),
+                size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            });
+        }
     }
 
     volumes.sort_by_key(|v| v.index);
-    if volumes.is_empty() || volumes[0].index != 1 {
+    if volumes.is_empty() {
         return None;
     }
     let total_bytes = volumes.iter().map(|v| v.size).sum();
@@ -584,6 +681,374 @@ pub fn family_from_entries(entries: &[PathBuf]) -> Option<SplitFamily> {
     })
 }
 
+/// Build a family from a list of entries that all belong to one split family.
+///
+/// Used by the nested cascade: an archive may contain <stem>.7z.001 +
+/// <stem>.7z.002 (or <stem>.zip + <stem>.z01 / <stem>.rar + <stem>.r00) as
+/// separate files. Returns None when the entries are not all volumes of the same
+/// family or when the first volume is missing.
+pub fn family_from_entries(entries: &[PathBuf]) -> Option<SplitFamily> {
+    family_from_entries_any(entries).filter(|f| !f.missing_first())
+}
+
+type FamilyKey = (PathBuf, String, SplitKind, SplitStyle, bool);
+
+fn file_key_in_dir(dir_key: &Path, file_name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        dir_key.join(file_name.to_lowercase())
+    }
+    #[cfg(not(windows))]
+    {
+        dir_key.join(file_name)
+    }
+}
+
+fn dir_mtime_ns(dir: &Path) -> Option<u128> {
+    fs::metadata(dir)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+}
+
+/// Pre-indexed directory cache for split / multi-volume archive families and
+/// file sizes. Built once per unique directory per batch and shared across
+/// enqueue, detection, and extraction so every directory is read at most once.
+#[derive(Clone, Debug, Default)]
+pub struct SplitIndex {
+    scanned_dirs: HashSet<PathBuf>,
+    dir_stamps: HashMap<PathBuf, Option<u128>>,
+    dir_read_count: usize,
+    families: HashMap<FamilyKey, Arc<SplitFamily>>,
+    file_sizes: HashMap<PathBuf, u64>,
+}
+
+impl SplitIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.scanned_dirs.is_empty()
+    }
+
+    pub fn dir_read_count(&self) -> usize {
+        self.dir_read_count
+    }
+
+    pub fn is_dir_scanned(&self, dir: &Path) -> bool {
+        let key = crate::util::normalize_path_key(dir);
+        self.scanned_dirs.contains(&key)
+    }
+
+    /// True only when `dir` is cached and its filesystem modification timestamp
+    /// matches the snapshot captured when indexed.
+    pub fn is_dir_fresh(&self, dir: &Path) -> bool {
+        let key = crate::util::normalize_path_key(dir);
+        if !self.scanned_dirs.contains(&key) {
+            return false;
+        }
+        let Some(cached_stamp) = self.dir_stamps.get(&key).copied().flatten() else {
+            return false;
+        };
+        dir_mtime_ns(dir) == Some(cached_stamp)
+    }
+
+    /// Drop cached split families and file sizes for a single directory.
+    pub fn invalidate_dir(&mut self, dir: &Path) {
+        let key = crate::util::normalize_path_key(dir);
+        self.scanned_dirs.remove(&key);
+        self.dir_stamps.remove(&key);
+        self.families.retain(|k, _| k.0 != key);
+        self.file_sizes
+            .retain(|k, _| k.parent() != Some(key.as_path()));
+    }
+
+    /// Copy one directory's cached snapshot from `other` into `self` if it is
+    /// still fresh on disk. Returns `true` when reused (zero `read_dir` calls).
+    pub fn copy_dir_from(&mut self, other: &SplitIndex, dir: &Path) -> bool {
+        if !other.is_dir_fresh(dir) {
+            return false;
+        }
+        let key = crate::util::normalize_path_key(dir);
+        self.invalidate_dir(dir);
+        self.scanned_dirs.insert(key.clone());
+        if let Some(stamp) = other.dir_stamps.get(&key) {
+            self.dir_stamps.insert(key.clone(), *stamp);
+        }
+        for (fk, fam) in &other.families {
+            if fk.0 == key {
+                self.families.insert(fk.clone(), Arc::clone(fam));
+            }
+        }
+        for (pk, size) in &other.file_sizes {
+            if pk.parent() == Some(key.as_path()) {
+                self.file_sizes.insert(pk.clone(), *size);
+            }
+        }
+        true
+    }
+
+    /// Merge cloned entries from `other` into `self`, replacing any prior data
+    /// for directories present in `other`.
+    pub fn merge_from(&mut self, other: &SplitIndex) {
+        for dir_key in &other.scanned_dirs {
+            self.scanned_dirs.insert(dir_key.clone());
+            self.families.retain(|k, _| &k.0 != dir_key);
+            self.file_sizes
+                .retain(|k, _| k.parent() != Some(dir_key.as_path()));
+            if let Some(stamp) = other.dir_stamps.get(dir_key) {
+                self.dir_stamps.insert(dir_key.clone(), *stamp);
+            }
+        }
+        for (k, v) in &other.families {
+            self.families.insert(k.clone(), Arc::clone(v));
+        }
+        for (k, v) in &other.file_sizes {
+            self.file_sizes.insert(k.clone(), *v);
+        }
+    }
+
+    pub fn scanned_dir_count(&self) -> usize {
+        self.scanned_dirs.len()
+    }
+
+    pub fn family_count(&self) -> usize {
+        self.families.len()
+    }
+
+    /// Read `dir` once (if not already indexed) and record all split families
+    /// and file sizes inside it.
+    pub fn index_directory(&mut self, dir: &Path) {
+        let _ = self.index_directory_cancellable(dir, &crate::cancel::CancelToken::new());
+    }
+
+    /// Read `dir` once with periodic cancellation checks. Returns `true` if
+    /// cancelled before completion (leaving `dir` unindexed so no partial
+    /// snapshot is ever cached).
+    pub fn index_directory_cancellable(
+        &mut self,
+        dir: &Path,
+        cancel: &crate::cancel::CancelToken,
+    ) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let dir_key = crate::util::normalize_path_key(dir);
+        if self.scanned_dirs.contains(&dir_key) {
+            return false;
+        }
+        let stamp = dir_mtime_ns(dir);
+        let mut entries: Vec<(PathBuf, u64)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            self.dir_read_count = self.dir_read_count.saturating_add(1);
+            for (idx, entry) in rd.flatten().enumerate() {
+                if idx & 127 == 0 && cancel.is_cancelled() {
+                    return true;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_dir() {
+                    continue;
+                }
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                entries.push((path, size));
+            }
+        }
+        if cancel.is_cancelled() {
+            return true;
+        }
+        self.ingest_directory_entries_with_stamp(dir, dir_key, stamp, &entries);
+        false
+    }
+
+    /// Ingest already-scanned direct file entries of `dir` without re-reading
+    /// the directory from disk.
+    pub fn ingest_directory_entries(&mut self, dir: &Path, entries: &[(PathBuf, u64)]) {
+        let dir_key = crate::util::normalize_path_key(dir);
+        let stamp = dir_mtime_ns(dir);
+        self.ingest_directory_entries_with_stamp(dir, dir_key, stamp, entries);
+    }
+
+    fn ingest_directory_entries_with_stamp(
+        &mut self,
+        dir: &Path,
+        dir_key: PathBuf,
+        stamp: Option<u128>,
+        entries: &[(PathBuf, u64)],
+    ) {
+        if !self.scanned_dirs.insert(dir_key.clone()) {
+            return;
+        }
+        self.dir_stamps.insert(dir_key.clone(), stamp);
+        let mut continuations: HashMap<(String, SplitKind, SplitStyle, bool), (String, Vec<VolumeEntry>, HashSet<u32>)> =
+            HashMap::new();
+        let mut legacy_primaries: HashMap<(String, SplitKind, SplitStyle, bool), (String, VolumeEntry)> =
+            HashMap::new();
+
+        for (path, size) in entries {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            self.file_sizes
+                .insert(file_key_in_dir(&dir_key, file_name), *size);
+            if let Some(candidate) = parse_volume_name(file_name) {
+                let key = (
+                    candidate.base.to_ascii_lowercase(),
+                    candidate.kind,
+                    candidate.style,
+                    candidate.encrypted,
+                );
+                let entry = continuations.entry(key).or_insert_with(|| {
+                    (candidate.base.clone(), Vec::new(), HashSet::new())
+                });
+                if entry.2.insert(candidate.index) {
+                    entry.1.push(VolumeEntry {
+                        index: candidate.index,
+                        path: path.clone(),
+                        size: *size,
+                    });
+                }
+            } else if let Some((p_base, p_kind, p_style, p_enc)) = parse_legacy_primary(file_name) {
+                let key = (p_base.to_ascii_lowercase(), p_kind, p_style, p_enc);
+                legacy_primaries.entry(key).or_insert_with(|| {
+                    (
+                        p_base,
+                        VolumeEntry {
+                            index: 1,
+                            path: path.clone(),
+                            size: *size,
+                        },
+                    )
+                });
+            }
+        }
+
+        for ((base_lower, kind, style, encrypted), (mut base, mut volumes, mut seen)) in
+            continuations
+        {
+            if matches!(style, SplitStyle::LegacyRar | SplitStyle::LegacyZip) {
+                let key = (base_lower.clone(), kind, style, encrypted);
+                if let Some((p_base, primary)) = legacy_primaries.remove(&key) {
+                    if seen.insert(1) {
+                        base = p_base;
+                        volumes.push(primary);
+                    }
+                }
+            }
+            volumes.sort_by_key(|v| v.index);
+            let total_bytes = volumes.iter().map(|v| v.size).sum();
+            let fam_key = (dir_key.clone(), base_lower, kind, style, encrypted);
+            self.families.insert(
+                fam_key,
+                Arc::new(SplitFamily {
+                    kind,
+                    style,
+                    base,
+                    encrypted,
+                    volumes,
+                    total_bytes,
+                    dir: dir.to_path_buf(),
+                }),
+            );
+        }
+    }
+
+    /// Index every unique parent directory appearing in `files` once.
+    pub fn build_for_files(files: &[PathBuf]) -> Self {
+        let mut index = Self::new();
+        let mut seen_raw: HashSet<PathBuf> = HashSet::new();
+        for file in files {
+            let parent = match file.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            if seen_raw.insert(parent.to_path_buf()) {
+                index.index_directory(parent);
+            }
+        }
+        index
+    }
+
+    /// Merge another index into `self` (used when merging streamed scan chunks).
+    pub fn merge(&mut self, other: SplitIndex) {
+        self.scanned_dirs.extend(other.scanned_dirs);
+        self.dir_stamps.extend(other.dir_stamps);
+        self.dir_read_count = self.dir_read_count.saturating_add(other.dir_read_count);
+        self.families.extend(other.families);
+        self.file_sizes.extend(other.file_sizes);
+    }
+
+    /// Look up the cached size of `path` recorded during indexing.
+    pub fn file_size(&self, path: &Path) -> Option<u64> {
+        let file_name = path.file_name()?.to_str()?;
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_key = crate::util::normalize_path_key(parent);
+        self.file_sizes
+            .get(&file_key_in_dir(&dir_key, file_name))
+            .copied()
+    }
+
+    /// O(1) lookup using a pre-normalized directory key.
+    pub fn lookup_with_dir_key(&self, path: &Path, dir_key: &Path) -> Option<Arc<SplitFamily>> {
+        if !self.scanned_dirs.contains(dir_key) {
+            return None;
+        }
+        let name = path.file_name()?.to_str()?;
+        if let Some(parsed) = parse_volume_name(name) {
+            let key = (
+                dir_key.to_path_buf(),
+                parsed.base.to_ascii_lowercase(),
+                parsed.kind,
+                parsed.style,
+                parsed.encrypted,
+            );
+            return self.families.get(&key).cloned();
+        }
+        let (base, kind, style, encrypted) = parse_legacy_primary(name)?;
+        let key = (
+            dir_key.to_path_buf(),
+            base.to_ascii_lowercase(),
+            kind,
+            style,
+            encrypted,
+        );
+        self.families.get(&key).cloned()
+    }
+
+    /// O(1) lookup for a file whose parent directory has been indexed.
+    pub fn lookup(&self, path: &Path) -> Option<Arc<SplitFamily>> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_key = crate::util::normalize_path_key(parent);
+        self.lookup_with_dir_key(path, &dir_key)
+    }
+
+    /// Return the indexed family when the parent directory was already scanned;
+    /// otherwise fall back to `discover(path)` so standalone single-volume drops
+    /// still locate their siblings.
+    pub fn lookup_or_discover(&self, path: &Path) -> Option<Arc<SplitFamily>> {
+        let parent = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir_key = crate::util::normalize_path_key(parent);
+        if self.scanned_dirs.contains(&dir_key) {
+            self.lookup_with_dir_key(path, &dir_key)
+        } else {
+            discover(path).map(Arc::new)
+        }
+    }
+}
+
 /// Group batch inputs: all volumes of one family collapse into a single task whose
 /// path is the first volume (or, when the first volume is not part of the batch,
 /// the lowest-numbered one so the engine can report the actionable skip reason).
@@ -593,11 +1058,12 @@ pub fn group_inputs(files: &[PathBuf]) -> Vec<PathBuf> {
         lowest: (u32, PathBuf),
     }
 
+    let mut dir_cache: HashMap<PathBuf, String> = HashMap::new();
     let mut parsed: Vec<Option<(String, u32)>> = Vec::with_capacity(files.len());
     let mut legacy_active_keys: HashSet<String> = HashSet::new();
 
     for file in files {
-        if let Some((key, index, is_legacy)) = volume_family_key(file) {
+        if let Some((key, index, is_legacy)) = volume_family_key_cached(file, &mut dir_cache) {
             if is_legacy {
                 legacy_active_keys.insert(key.clone());
             }
@@ -611,7 +1077,7 @@ pub fn group_inputs(files: &[PathBuf]) -> Vec<PathBuf> {
     // in the same batch so `[foo.z01, foo.zip]` collapses into `[foo.zip]`.
     for (file, slot) in files.iter().zip(parsed.iter_mut()) {
         if slot.is_none() {
-            if let Some(key) = legacy_primary_family_key(file) {
+            if let Some(key) = legacy_primary_family_key_cached(file, &mut dir_cache) {
                 if legacy_active_keys.contains(&key) {
                     *slot = Some((key, 1));
                 }
@@ -653,7 +1119,23 @@ pub fn group_inputs(files: &[PathBuf]) -> Vec<PathBuf> {
     out
 }
 
-fn volume_family_key(file: &Path) -> Option<(String, u32, bool)> {
+fn cached_family_dir(file: &Path, cache: &mut HashMap<PathBuf, String>) -> String {
+    let parent = match file.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if let Some(hit) = cache.get(parent) {
+        return hit.clone();
+    }
+    let resolved = family_dir(file).display().to_string();
+    cache.insert(parent.to_path_buf(), resolved.clone());
+    resolved
+}
+
+fn volume_family_key_cached(
+    file: &Path,
+    dir_cache: &mut HashMap<PathBuf, String>,
+) -> Option<(String, u32, bool)> {
     let name = file.file_name()?.to_str()?;
     let parsed = parse_volume_name(name)?;
     let is_legacy = matches!(parsed.style, SplitStyle::LegacyRar | SplitStyle::LegacyZip);
@@ -664,14 +1146,17 @@ fn volume_family_key(file: &Path) -> Option<(String, u32, bool)> {
             parsed.kind,
             parsed.style,
             parsed.encrypted,
-            family_dir(file).display()
+            cached_family_dir(file, dir_cache)
         ),
         parsed.index,
         is_legacy,
     ))
 }
 
-fn legacy_primary_family_key(file: &Path) -> Option<String> {
+fn legacy_primary_family_key_cached(
+    file: &Path,
+    dir_cache: &mut HashMap<PathBuf, String>,
+) -> Option<String> {
     let name = file.file_name()?.to_str()?;
     let (base, kind, style, encrypted) = parse_legacy_primary(name)?;
     Some(format!(
@@ -680,7 +1165,7 @@ fn legacy_primary_family_key(file: &Path) -> Option<String> {
         kind,
         style,
         encrypted,
-        family_dir(file).display()
+        cached_family_dir(file, dir_cache)
     ))
 }
 
@@ -1074,5 +1559,118 @@ mod tests {
         fs::write(&first, b"not-a-7z").unwrap();
         assert_eq!(expected_7z_volumes(&first), None);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn split_index_indexes_once_and_preserves_standalone_and_encryption_isolation() {
+        let dir = temp_dir("index-1024");
+        let mut all_paths = Vec::with_capacity(1024);
+        for i in 0..1000 {
+            let p = dir.join(format!("item_{i:04}.zip"));
+            fs::write(&p, b"zip!").unwrap();
+            all_paths.push(p);
+        }
+        // Plain split 7z family (2 volumes)
+        let s1 = dir.join("bundle.7z.001");
+        let s2 = dir.join("bundle.7z.002");
+        fs::write(&s1, b"1111").unwrap();
+        fs::write(&s2, b"2222").unwrap();
+        all_paths.push(s1.clone());
+        all_paths.push(s2.clone());
+        // Encrypted split 7z family with same base name
+        let e1 = dir.join("bundle.7z.001.enc");
+        let e2 = dir.join("bundle.7z.002.enc");
+        fs::write(&e1, b"eeee1").unwrap();
+        fs::write(&e2, b"eeee2").unwrap();
+        all_paths.push(e1.clone());
+        all_paths.push(e2.clone());
+        // Legacy WinZip family
+        let lz = dir.join("old.zip");
+        let l1 = dir.join("old.z01");
+        fs::write(&lz, b"pk00").unwrap();
+        fs::write(&l1, b"pk01").unwrap();
+        all_paths.push(lz.clone());
+        all_paths.push(l1.clone());
+
+        let index = SplitIndex::build_for_files(&all_paths);
+        assert_eq!(index.scanned_dir_count(), 1);
+        assert!(index.is_dir_scanned(&dir));
+        assert_eq!(index.family_count(), 3);
+        assert_eq!(index.file_size(&all_paths[0]), Some(4));
+
+        // Plain vs encrypted stay separate.
+        let plain_fam = index.lookup(&s2).unwrap();
+        assert!(!plain_fam.encrypted);
+        assert_eq!(plain_fam.volume_count(), 2);
+        assert_eq!(plain_fam.total_bytes, 8);
+        assert_eq!(plain_fam.first().unwrap().path, s1);
+
+        let enc_fam = index.lookup(&e2).unwrap();
+        assert!(enc_fam.encrypted);
+        assert_eq!(enc_fam.volume_count(), 2);
+        assert_eq!(enc_fam.total_bytes, 10);
+
+        let legacy_fam = index.lookup(&l1).unwrap();
+        assert_eq!(legacy_fam.style, SplitStyle::LegacyZip);
+        assert_eq!(legacy_fam.first().unwrap().path, lz);
+
+        // Non-split file returns None without re-reading disk.
+        assert!(index.lookup(&all_paths[0]).is_none());
+
+        // Standalone lookup against an empty index still discovers siblings on disk.
+        let empty = SplitIndex::new();
+        let solo_found = empty.lookup_or_discover(&l1).unwrap();
+        assert_eq!(solo_found.volume_count(), 2);
+        assert_eq!(solo_found.first().unwrap().path, lz);
+        let solo_7z = empty.lookup_or_discover(&s2).unwrap();
+        assert_eq!(solo_7z.volume_count(), 2);
+        assert_eq!(solo_7z.first().unwrap().path, s1);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn to_group_info_reports_missing_hints_and_scopes_family_id_by_dir() {
+        let dir_a = temp_dir("grp-a");
+        let dir_b = temp_dir("grp-b");
+        for (dir, names) in [
+            (&dir_a, vec!["pack.7z.001", "pack.7z.003"]),
+            (&dir_b, vec!["pack.7z.002"]),
+        ] {
+            for name in names {
+                fs::write(dir.join(name), b"12345").unwrap();
+            }
+        }
+        let fam_a = discover(&dir_a.join("pack.7z.001")).unwrap();
+        let fam_b = discover(&dir_b.join("pack.7z.002")).unwrap();
+        assert_ne!(fam_a.family_id(), fam_b.family_id());
+
+        let info_a = fam_a.to_group_info();
+        assert_eq!(info_a.volumes.len(), 2);
+        assert_eq!(info_a.total_bytes, 10);
+        assert!(!info_a.missing_first);
+        assert!(
+            info_a
+                .missing_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("pack.7z.002")),
+            "unexpected hint: {:?}",
+            info_a.missing_hint
+        );
+
+        let info_b = fam_b.to_group_info();
+        assert_eq!(info_b.volumes.len(), 1);
+        assert!(info_b.missing_first);
+        assert!(
+            info_b
+                .missing_hint
+                .as_deref()
+                .is_some_and(|h| h.contains("pack.7z.001")),
+            "unexpected hint: {:?}",
+            info_b.missing_hint
+        );
+
+        let _ = fs::remove_dir_all(&dir_a);
+        let _ = fs::remove_dir_all(&dir_b);
     }
 }

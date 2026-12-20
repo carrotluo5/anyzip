@@ -110,7 +110,7 @@ checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
 name = "anyzip"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "anyzip-core",
  "anyzip-embedded-7z",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "anyzip-cli"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "anyzip-core",
  "anyzip-embedded-7z",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "anyzip-core"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "aes",
  "argon2",
@@ -165,14 +165,14 @@ dependencies = [
 
 [[package]]
 name = "anyzip-embedded-7z"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "anyzip-unpack-core"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "anyzip-core",
  "dirs 6.0.0",

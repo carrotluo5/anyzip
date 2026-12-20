@@ -639,9 +639,17 @@ fn probe_head_blocking(path: &Path, known: Option<&str>) -> Result<HeadProbe> {
     })
 }
 
+/// Pre-resolved split-family lookup result passed into detection so a batch
+/// that already indexed the directory never rescans it.
+#[derive(Clone, Copy)]
+pub enum KnownSplit<'a> {
+    Unchecked,
+    Checked(Option<&'a crate::split::SplitFamily>),
+}
+
 /// Full detection for one file.
 pub async fn detect(sz: &SevenZip, path: &Path, cancel: &CancelToken) -> Result<Detection> {
-    detect_with_fingerprint(sz, path, cancel, None).await
+    detect_with_context(sz, path, cancel, None, KnownSplit::Unchecked).await
 }
 
 /// Detection that reuses `known_fingerprint` when the caller already computed it
@@ -651,6 +659,18 @@ pub async fn detect_with_fingerprint(
     path: &Path,
     cancel: &CancelToken,
     known_fingerprint: Option<&str>,
+) -> Result<Detection> {
+    detect_with_context(sz, path, cancel, known_fingerprint, KnownSplit::Unchecked).await
+}
+
+/// Detection that reuses optional pre-computed fingerprint and split-family
+/// lookup results.
+pub async fn detect_with_context(
+    sz: &SevenZip,
+    path: &Path,
+    cancel: &CancelToken,
+    known_fingerprint: Option<&str>,
+    known_split: KnownSplit<'_>,
 ) -> Result<Detection> {
     if cancel.is_cancelled() {
         return Err(UpError::Cancelled);
@@ -856,7 +876,7 @@ pub async fn detect_with_fingerprint(
             det.format = Some(l.archive_type.clone());
         }
         det.total_entries = l.file_count();
-        det.encrypted_entries = l.encrypted_entries().count();
+        det.encrypted_entries = l.encrypted_count();
         det.top_level = l.top_level(true);
         det.total_uncompressed = l.total_uncompressed();
         det.quick_entry = l.smallest_encrypted().map(|e| e.raw_path.clone());
@@ -888,7 +908,15 @@ pub async fn detect_with_fingerprint(
 
         // Split / multi-volume family: the first/primary volume is the entry
         // point, and 7-Zip reads the sibling volumes from the same folder.
-        if let Some(family) = crate::split::discover(path) {
+        let discovered_split;
+        let split_ref = match known_split {
+            KnownSplit::Unchecked => {
+                discovered_split = crate::split::discover(path);
+                discovered_split.as_ref()
+            }
+            KnownSplit::Checked(fam) => fam,
+        };
+        if let Some(family) = split_ref {
             det.container = family.kind.container().to_string();
             det.format = Some(family.kind.ext().to_string());
             det.kind = FileKind::Archive;

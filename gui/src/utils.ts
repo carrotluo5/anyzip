@@ -1,4 +1,12 @@
-import { DEFAULT_SETTINGS, FileKind, PasswordState, Settings, TaskStatus, ThemeMode } from "./types";
+import {
+  type ConflictMode,
+  DEFAULT_SETTINGS,
+  type FileKind,
+  type PasswordState,
+  type Settings,
+  type TaskStatus,
+  type ThemeMode,
+} from "./types.ts";
 
 export const CSS_MASK_SUPPORTED = (() => {
   try {
@@ -21,7 +29,10 @@ export function basename(p: string): string {
 
 export function humanBytes(n: number): string {
   if (!Number.isFinite(n) || n <= 0) return "0 B";
-  if (n < 1024) return n + " B";
+  if (n < 1024) {
+    const rounded = Math.round(n);
+    return rounded >= 1024 ? "1.0 KB" : `${rounded} B`;
+  }
   const units = ["KB", "MB", "GB", "TB", "PB"];
   let value = n / 1024;
   let i = 0;
@@ -64,6 +75,8 @@ export function statusLabel(status: TaskStatus | null | undefined): string {
   switch (status) {
     case "success":
       return "成功";
+    case "partial_success":
+      return "部分成功";
     case "skipped":
       return "已跳过";
     case "needs_password":
@@ -200,12 +213,77 @@ export function themeLabel(theme: ThemeMode): string {
   }
 }
 
+const VALID_CONFLICT_MODES: readonly ConflictMode[] = [
+  "rename",
+  "skip",
+  "overwrite",
+  "overwrite_older",
+  "keep_larger",
+  "ask",
+];
+
+export function conflictLabel(mode: ConflictMode): string {
+  switch (mode) {
+    case "rename":
+      return "自动重命名";
+    case "skip":
+      return "跳过已存在";
+    case "overwrite":
+      return "直接覆盖";
+    case "overwrite_older":
+      return "仅覆盖较旧文件";
+    case "keep_larger":
+      return "保留较大文件";
+    case "ask":
+      return "逐项询问";
+    default:
+      return "自动重命名";
+  }
+}
+
+export function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return "计算中…";
+  if (bytesPerSec < 1) return "小于 1 B/s";
+  if (bytesPerSec < 1024) {
+    const rounded = Math.round(bytesPerSec);
+    return rounded >= 1024 ? `${humanBytes(1024)}/s` : `${rounded} B/s`;
+  }
+  return `${humanBytes(bytesPerSec)}/s`;
+}
+
+export function formatEta(seconds: number | null | undefined): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "估算中…";
+  const s = Math.max(0, Math.round(seconds));
+  if (s < 1) return "即将完成";
+  if (s < 60) return `剩余 ${s} 秒`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return rem > 0 ? `剩余 ${m} 分 ${rem} 秒` : `剩余 ${m} 分钟`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm > 0 ? `剩余 ${h} 小时 ${rm} 分` : `剩余 ${h} 小时`;
+}
+
+export function formatTimestamp(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) return "未知时间";
+  try {
+    const d = new Date(ms);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  } catch {
+    return "未知时间";
+  }
+}
+
 export function normalizeSettings(raw: Partial<Settings> | null | undefined): Settings {
   const merged: Settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
   const theme = merged.theme;
+  const conflict = VALID_CONFLICT_MODES.includes(merged.conflict) ? merged.conflict : "rename";
   return {
     ...merged,
     theme: theme === "light" || theme === "dark" || theme === "system" ? theme : "system",
+    concurrencyMode: merged.concurrencyMode === "auto" ? "auto" : "manual",
+    conflict,
   };
 }
 

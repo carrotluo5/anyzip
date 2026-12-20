@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ConflictMode, LayoutMode, LiveCounts, Settings, Summary, Task } from "../types";
+import type { QueueFilter, QueueStats } from "../task-store";
 import { basename, CSS_MASK_SUPPORTED, humanBytes } from "../utils";
 import {
   ChevronDownIcon,
@@ -13,15 +14,23 @@ import {
   UploadIcon,
   XIcon,
 } from "./Icons";
-import { TaskRow } from "./TaskRow";
+import { VirtualTaskList } from "./VirtualTaskList";
 
-type QueueFilter = "all" | "queued" | "running" | "done" | "issue";
 type PopoverKind = "pw" | "output" | null;
 
+interface ScanState {
+  active: boolean;
+  found: number;
+  source: string;
+}
+
 interface QueueCanvasProps {
-  tasks: Task[];
-  queuedTasks: Task[];
-  retryableTasks: Task[];
+  taskMap: Map<string, Task>;
+  listVersion: number;
+  queueStats: QueueStats;
+  getFilteredKeys: (filter: QueueFilter) => string[];
+  scanState: ScanState | null;
+  onCancelScan: () => void;
   running: boolean;
   paused: boolean;
   password: string;
@@ -31,7 +40,14 @@ interface QueueCanvasProps {
   autoStart: boolean;
   summary: Summary | null;
   counts: LiveCounts;
-  batchProgress: { percent: number; known: boolean };
+  batchProgress: {
+    settled: number;
+    total: number;
+    percent: number;
+    known: boolean;
+    waitingInput?: boolean;
+  };
+  throughputText: string;
   activity: string;
   skipNotice: string[] | null;
   onPasswordChange: (value: string) => void;
@@ -56,14 +72,21 @@ interface QueueCanvasProps {
   onReextractOne: (path: string) => void;
   onReveal: (path: string) => void;
   onInspect: (path: string) => void;
+  onPreview: (path: string) => void;
   onRemoveTask: (key: string) => void;
   onToggleWarnings: (key: string) => void;
+  onToggleVolumes: (key: string) => void;
+  onResumeNested: (task: Task, inlinePassword?: string | null, remember?: boolean) => void;
+  onTaskContextMenu?: (e: React.MouseEvent, task: Task) => void;
 }
 
 export function QueueCanvas({
-  tasks,
-  queuedTasks,
-  retryableTasks,
+  taskMap,
+  listVersion,
+  queueStats,
+  getFilteredKeys,
+  scanState,
+  onCancelScan,
   running,
   paused,
   password,
@@ -74,6 +97,7 @@ export function QueueCanvas({
   summary,
   counts,
   batchProgress,
+  throughputText,
   activity,
   skipNotice,
   onPasswordChange,
@@ -98,8 +122,12 @@ export function QueueCanvas({
   onReextractOne,
   onReveal,
   onInspect,
+  onPreview,
   onRemoveTask,
   onToggleWarnings,
+  onToggleVolumes,
+  onResumeNested,
+  onTaskContextMenu,
 }: QueueCanvasProps) {
   const [filter, setFilter] = useState<QueueFilter>("all");
   const [popover, setPopover] = useState<PopoverKind>(null);
@@ -135,45 +163,27 @@ export function QueueCanvas({
     }
   }, [popover]);
 
-  const bucketCounts = useMemo(() => {
-    let queued = 0;
-    let active = 0;
-    let done = 0;
-    let issue = 0;
-    for (const task of tasks) {
-      if (task.phase === "queued") queued += 1;
-      else if (task.phase === "running") active += 1;
-      else {
-        done += 1;
-        if (task.status === "failed" || task.status === "needs_password") issue += 1;
-      }
-    }
-    return { all: tasks.length, queued, running: active, done, issue };
-  }, [tasks]);
+  const bucketCounts = useMemo(
+    () => ({
+      all: queueStats.all,
+      queued: queueStats.queued,
+      running: queueStats.running,
+      done: queueStats.done,
+      issue: queueStats.issue,
+    }),
+    [queueStats],
+  );
 
   const activeFilter: QueueFilter = filter !== "all" && bucketCounts[filter] === 0 ? "all" : filter;
 
-  const visibleTasks = useMemo(() => {
-    switch (activeFilter) {
-      case "queued":
-        return tasks.filter((t) => t.phase === "queued");
-      case "running":
-        return tasks.filter((t) => t.phase === "running");
-      case "done":
-        return tasks.filter((t) => t.phase === "done");
-      case "issue":
-        return tasks.filter(
-          (t) => t.phase === "done" && (t.status === "failed" || t.status === "needs_password"),
-        );
-      default:
-        return tasks;
-    }
-  }, [tasks, activeFilter]);
-
-  const queuedSize = useMemo(
-    () => queuedTasks.reduce((acc, t) => acc + (t.size ?? 0), 0),
-    [queuedTasks],
+  const visibleKeys = useMemo(
+    () => getFilteredKeys(activeFilter),
+    [getFilteredKeys, activeFilter, queueStats],
   );
+
+  const queuedCount = queueStats.queuedCount;
+  const queuedSize = queueStats.queuedSize;
+  const retryableCount = queueStats.retryableKeys.length;
 
   const outputShortLabel = settings.outputRoot ? basename(settings.outputRoot) : "原文件目录";
 
@@ -246,6 +256,9 @@ export function QueueCanvas({
               <option value="rename">自动重命名</option>
               <option value="skip">跳过已存在</option>
               <option value="overwrite">直接覆盖</option>
+              <option value="overwrite_older">仅覆盖较旧文件</option>
+              <option value="keep_larger">保留较大文件</option>
+              <option value="ask">逐项询问</option>
             </select>
           </label>
         </div>
@@ -266,7 +279,7 @@ export function QueueCanvas({
   }
 
   /* ==================== 空态：极致单画布拖放区 ==================== */
-  if (tasks.length === 0) {
+  if (bucketCounts.all === 0) {
     return (
       <div className="canvas empty-state">
         <div className="empty-center">
@@ -277,6 +290,14 @@ export function QueueCanvas({
           <p className="empty-sub">
             zip · 7z · rar · 分卷 · 伪装包 · 自解压 EXE · .enc · 多层嵌套自动拆解
           </p>
+          {scanState?.active ? (
+            <div className="scan-banner inline">
+              <span>正在扫描（{scanState.source}）：已发现 {scanState.found} 项…</span>
+              <button type="button" className="btn-ghost sm" onClick={onCancelScan}>
+                取消扫描
+              </button>
+            </div>
+          ) : null}
           <div className="empty-actions">
             <button type="button" className="btn-primary" onClick={() => onPickInput("files")}>
               选择文件
@@ -386,6 +407,16 @@ export function QueueCanvas({
         </div>
       </div>
 
+      {/* 扫描进度条 */}
+      {scanState?.active ? (
+        <div className="scan-banner">
+          <span>正在后台扫描（{scanState.source}），已发现 {scanState.found} 项…</span>
+          <button type="button" className="btn-ghost sm" onClick={onCancelScan}>
+            取消扫描
+          </button>
+        </div>
+      ) : null}
+
       {/* 跳过提示条 */}
       {skipNotice ? (
         <div className="banner-warn">
@@ -430,11 +461,24 @@ export function QueueCanvas({
               {running
                 ? paused
                   ? "已暂停 · 等待当前任务完成"
-                  : activity || "正在处理队列…"
+                  : batchProgress.waitingInput && !throughputText.includes("其余任务进行中")
+                    ? "等待冲突选择…"
+                    : activity || "正在处理队列…"
                 : "批次已完成"}
             </span>
             <div className="batch-stats">
+              {batchProgress.total > 0 ? (
+                <span className="stat-chip">
+                  本批 {batchProgress.settled} / {batchProgress.total}
+                </span>
+              ) : null}
+              {queueStats.all !== batchProgress.total && batchProgress.total > 0 ? (
+                <span className="stat-chip">队列共 {queueStats.all}</span>
+              ) : null}
               {counts.success > 0 ? <span className="stat-chip ok">成功 {counts.success}</span> : null}
+              {counts.partial_success > 0 ? (
+                <span className="stat-chip warn">部分成功 {counts.partial_success}</span>
+              ) : null}
               {counts.skipped > 0 ? <span className="stat-chip">跳过 {counts.skipped}</span> : null}
               {counts.needs_password > 0 ? (
                 <span className="stat-chip warn">需密码 {counts.needs_password}</span>
@@ -442,6 +486,7 @@ export function QueueCanvas({
               {counts.failed > 0 ? <span className="stat-chip bad">失败 {counts.failed}</span> : null}
               {counts.cancelled > 0 ? <span className="stat-chip">取消 {counts.cancelled}</span> : null}
               <span className="batch-numbers">
+                {running && throughputText ? `${throughputText} · ` : ""}
                 {batchProgress.known ? `${batchProgress.percent}% · ` : ""}
                 {humanBytes(counts.bytes)}
                 {summary ? ` · ${(summary.elapsed_ms / 1000).toFixed(1)}s` : ""}
@@ -451,32 +496,32 @@ export function QueueCanvas({
         </div>
       ) : null}
 
-      {/* 任务列表 */}
-      <div className="task-list" role="list">
-        {visibleTasks.length === 0 ? (
+      {/* 虚拟滚动任务列表 */}
+      <VirtualTaskList
+        keys={visibleKeys}
+        taskMap={taskMap}
+        listVersion={listVersion}
+        running={running}
+        onRetry={onRetryOne}
+        onRetryWithPassword={onRetryWithPassword}
+        onReextract={onReextractOne}
+        onReveal={onReveal}
+        onInspect={onInspect}
+        onPreview={onPreview}
+        onRemove={onRemoveTask}
+        onToggleWarnings={onToggleWarnings}
+        onToggleVolumes={onToggleVolumes}
+        onResumeNested={onResumeNested}
+        onContextMenu={onTaskContextMenu}
+        emptySlot={
           <div className="empty-filter">
             <span>当前筛选下没有任务</span>
             <button type="button" className="link-btn" onClick={() => setFilter("all")}>
               查看全部
             </button>
           </div>
-        ) : (
-          visibleTasks.map((task) => (
-            <TaskRow
-              key={task.key}
-              task={task}
-              running={running}
-              onRetry={onRetryOne}
-              onRetryWithPassword={onRetryWithPassword}
-              onReextract={onReextractOne}
-              onReveal={onReveal}
-              onInspect={onInspect}
-              onRemove={onRemoveTask}
-              onToggleWarnings={onToggleWarnings}
-            />
-          ))
-        )}
-      </div>
+        }
+      />
 
       {/* 底部动作栏 Dock */}
       <footer className="action-dock">
@@ -579,9 +624,9 @@ export function QueueCanvas({
             </button>
           </div>
 
-          {queuedTasks.length > 0 ? (
+          {queuedCount > 0 ? (
             <span className="dock-summary">
-              待解 {queuedTasks.length} 项 · {humanBytes(queuedSize)}
+              待解 {queuedCount} 项 · {humanBytes(queuedSize)}
             </span>
           ) : null}
         </div>
@@ -589,19 +634,19 @@ export function QueueCanvas({
         <div className="dock-right">
           {!running ? (
             <>
-              {retryableTasks.length > 0 ? (
+              {retryableCount > 0 ? (
                 <button type="button" className="btn-soft" onClick={onRetryFailed}>
                   <RefreshIcon size={13} />
-                  <span>重试异常 ({retryableTasks.length})</span>
+                  <span>重试异常 ({retryableCount})</span>
                 </button>
               ) : null}
               <button
                 type="button"
                 className="btn-primary"
-                disabled={queuedTasks.length === 0}
+                disabled={queuedCount === 0}
                 onClick={onStart}
               >
-                开始解压{queuedTasks.length > 0 ? ` (${queuedTasks.length})` : ""}
+                开始解压{queuedCount > 0 ? ` (${queuedCount})` : ""}
               </button>
             </>
           ) : (

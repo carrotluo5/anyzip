@@ -299,3 +299,62 @@ export function WinCloseIcon() {
     </svg>
   );
 }
+
+export function HistoryIcon({ size = 15, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l4 2" />
+    </Svg>
+  );
+}
+
+export function LayersIcon({ size = 13, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+      <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+      <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+    </Svg>
+  );
+}
+
+export function FileIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" />
+      <path d="M14 2v4a2 2 0 0 0 2 2h4" />
+    </Svg>
+  );
+}
+
+export function PlayIcon({ size = 13, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <polygon points="6 3 20 12 6 21 6 3" />
+    </Svg>
+  );
+}
+
+export function ListTreeIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <path d="M21 12h-8" />
+      <path d="M21 6H8" />
+      <path d="M21 18h-8" />
+      <path d="M3 6v4c0 1.1.9 2 2 2h3" />
+      <path d="M3 10v6c0 1.1.9 2 2 2h3" />
+    </Svg>
+  );
+}
+
+export function MoreHorizontalIcon({ size = 14, ...rest }: IconProps) {
+  return (
+    <Svg size={size} {...rest}>
+      <circle cx="12" cy="12" r="1" />
+      <circle cx="19" cy="12" r="1" />
+      <circle cx="5" cy="12" r="1" />
+    </Svg>
+  );
+}

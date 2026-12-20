@@ -8,11 +8,24 @@ export type FileKind =
 
 export type PasswordState = "no_password" | "needs_password" | "unknown";
 
-export type TaskStatus = "success" | "skipped" | "needs_password" | "failed" | "cancelled";
+export type TaskStatus =
+  | "success"
+  | "partial_success"
+  | "skipped"
+  | "needs_password"
+  | "failed"
+  | "cancelled";
 
-export type ConflictMode = "rename" | "skip" | "overwrite";
+export type ConflictMode =
+  | "rename"
+  | "skip"
+  | "overwrite"
+  | "overwrite_older"
+  | "keep_larger"
+  | "ask";
 export type LayoutMode = "smart" | "folder" | "direct";
 export type ThemeMode = "system" | "light" | "dark";
+export type ConcurrencyMode = "manual" | "auto";
 
 export interface Detection {
   path: string;
@@ -37,6 +50,157 @@ export interface Detection {
   notes: string[];
 }
 
+export interface SplitVolumeInfo {
+  index: number;
+  name: string;
+  path: string;
+  size: number;
+}
+
+export interface SplitGroupInfo {
+  familyId: string;
+  displayName: string;
+  format: string;
+  encrypted: boolean;
+  volumes: SplitVolumeInfo[];
+  expectedVolumes?: number | null;
+  missingFirst: boolean;
+  missingHint?: string | null;
+  totalBytes: number;
+}
+
+export interface NestedPending {
+  resumeId?: string;
+  originPath?: string;
+  depth: number;
+  consumedDepth?: number;
+  maxDepth?: number;
+  isSplit?: boolean;
+  expectedFirstName?: string | null;
+  innerPaths: string[];
+  resumeEntry: string;
+  destDir: string;
+  reason: string;
+  cause: "needs_password" | "missing_volume" | "max_depth" | "extract_failed" | string;
+  missingHint?: string | null;
+}
+
+export type PreviewConflictKind = "file_exists" | "dir_exists" | "type_conflict";
+
+export interface PreviewNodeDto {
+  path: string;
+  name: string;
+  isDir: boolean;
+  size: number;
+  packed: number;
+  encrypted: boolean;
+  modified?: string | null;
+  childCount: number;
+  fileCount: number;
+  conflict?: PreviewConflictKind | null;
+  existingSize?: number | null;
+  existingMtimeMs?: number | null;
+}
+
+export interface PreviewChildrenPage {
+  parentPath: string;
+  nodes: PreviewNodeDto[];
+  total: number;
+  offset: number;
+  hasMore: boolean;
+}
+
+export interface PreviewSummaryDto {
+  previewId: number;
+  path: string;
+  name: string;
+  kind: FileKind;
+  format?: string | null;
+  archiveSize: number;
+  totalFiles: number;
+  totalDirs: number;
+  totalUncompressed: number;
+  hasNestedArchives?: boolean;
+  sizeEstimateScope?: "exact" | "outer_only" | string;
+  encrypted: boolean;
+  needsPassword: boolean;
+  passwordError?: string | null;
+  destRoot: string;
+  foldered: boolean;
+  freeSpace?: number | null;
+  requiredSpace: number;
+  spaceWarning: boolean;
+  conflictCount: number;
+  conflictsTruncated: boolean;
+  conflictsSample: PreviewNodeDto[];
+  split?: SplitGroupInfo | null;
+  rootChildren: PreviewNodeDto[];
+  rootTotal: number;
+  rootHasMore: boolean;
+  treeTruncated: boolean;
+  notes: string[];
+}
+
+export interface PreviewProgressPayload {
+  previewId: number;
+  scanned: number;
+  totalBytes: number;
+}
+
+export interface PreviewErrorPayload {
+  previewId: number;
+  message: string;
+  cancelled: boolean;
+}
+
+export type ConflictKindDto = "file_vs_file" | "file_vs_dir" | "dir_vs_file";
+
+export interface ConflictPromptDto {
+  id: number;
+  taskId: number;
+  archivePath: string;
+  targetPath: string;
+  kind: ConflictKindDto;
+  incomingSize: number;
+  incomingMtimeMs?: number | null;
+  existingSize: number;
+  existingMtimeMs?: number | null;
+}
+
+export interface HistoryRecord {
+  id: string;
+  timestampMs: number;
+  sourcePath: string;
+  sourceName: string;
+  relatedCount: number;
+  destPath?: string | null;
+  outputs: string[];
+  status: TaskStatus;
+  errorKind?: string | null;
+  files: number;
+  skippedFiles: number;
+  bytes: number;
+  elapsedMs: number;
+  reason?: string | null;
+  sourceWindow: string;
+}
+
+export type NestedVerifyFailureKind =
+  | "missing_volume"
+  | "input_changed"
+  | "input_missing"
+  | "unverifiable_identity"
+  | "invalid_record"
+  | "expired";
+
+export interface NestedResumeCheckDto {
+  valid: boolean;
+  failureKind?: NestedVerifyFailureKind | null;
+  reason?: string | null;
+  missingPaths: string[];
+  split?: SplitGroupInfo | null;
+}
+
 export interface TaskOutcome {
   task_id: number;
   status: TaskStatus | null;
@@ -45,6 +209,11 @@ export interface TaskOutcome {
   dest?: string | null;
   files: number;
   bytes: number;
+  skipped_files?: number;
+  renamed_items?: number;
+  outputs?: string[];
+  integrity_issues?: boolean;
+  nested_pending?: NestedPending | null;
   reason?: string | null;
   password_source?: string | null;
   passwords_tried: number;
@@ -56,6 +225,7 @@ export interface TaskOutcome {
 export interface Summary {
   total: number;
   success: number;
+  partial_success: number;
   skipped: number;
   needs_password: number;
   failed: number;
@@ -65,10 +235,23 @@ export interface Summary {
 }
 
 export type TaskEvent =
-  | { type: "task_queued"; id: number; path: string; size: number }
+  | {
+      type: "task_queued";
+      id: number;
+      path: string;
+      size: number;
+      split?: SplitGroupInfo | null;
+    }
   | { type: "task_stage"; id: number; stage: string; detail?: string | null }
   | { type: "task_detected"; id: number; detection: Detection }
-  | { type: "task_progress"; id: number; percent: number | null; line?: string | null }
+  | {
+      type: "task_progress";
+      id: number;
+      percent: number | null;
+      line?: string | null;
+      processed_bytes?: number | null;
+      total_bytes?: number | null;
+    }
   | { type: "task_password_attempt"; id: number; source: string; ok: boolean; tried: number }
   | { type: "task_password_missing"; id: number; tried: number }
   | { type: "task_finished"; id: number; outcome: TaskOutcome }
@@ -77,6 +260,7 @@ export type TaskEvent =
 export interface Settings {
   outputRoot: string | null;
   jobs: number;
+  concurrencyMode: ConcurrencyMode;
   conflict: ConflictMode;
   layout: LayoutMode;
   skipProcessed: boolean;
@@ -161,15 +345,58 @@ export interface OpenPathsPayload {
   source: string;
 }
 
+export interface ScannedEntryDto {
+  path: string;
+  size: number;
+  split?: SplitGroupInfo | null;
+}
+
+export interface ScanBatchPayload {
+  scanId: number;
+  source: string;
+  autoStart: boolean;
+  layout?: LayoutMode | null;
+  entries: ScannedEntryDto[];
+  totalFound: number;
+  dirsScanned: number;
+  done: boolean;
+  cancelled: boolean;
+}
+
 export interface QuickOutcomeBrief {
+  taskId?: number;
+  key?: string;
   path: string;
   status: TaskStatus | null;
   dest: string | null;
+  revealTarget?: string | null;
   reason: string | null;
+  format?: string | null;
+  split?: SplitGroupInfo | null;
   files: number;
+  bytes?: number;
+  skippedFiles?: number;
+  renamedItems?: number;
+  outputs?: string[];
+  warnings?: string[];
+  integrityIssues?: boolean;
+  nestedPending?: NestedPending | null;
+}
+
+export interface ConflictClearedPayload {
+  window: "main" | "quick";
+  batchId: number;
+  conflictId?: number | null;
+}
+
+export interface QuickPlanPayload {
+  attemptId: number;
+  scanning: boolean;
+  tasks: ScannedEntryDto[];
 }
 
 export interface QuickDonePayload {
+  attemptId?: number;
   summary: Summary;
   openTargets: string[];
   deletedCount: number;
@@ -238,6 +465,15 @@ export interface Task {
   warningsOpen?: boolean;
   files?: number;
   bytes?: number;
+  skipped_files?: number;
+  renamed_items?: number;
+  outputs?: string[];
+  integrity_issues?: boolean;
+  nestedPending?: NestedPending | null;
+  splitGroup?: SplitGroupInfo | null;
+  volumesOpen?: boolean;
+  processedBytes?: number | null;
+  totalBytes?: number | null;
   elapsed_ms?: number;
   password_source?: string | null;
   detection?: Detection | null;
@@ -250,6 +486,7 @@ export type Tab = "queue" | "passwords" | "logs" | "settings";
 export const DEFAULT_SETTINGS: Settings = {
   outputRoot: null,
   jobs: 2,
+  concurrencyMode: "manual",
   conflict: "rename",
   layout: "smart",
   skipProcessed: false,
@@ -284,6 +521,13 @@ export const REQUEUE: Partial<Task> = {
   warningsOpen: false,
   files: undefined,
   bytes: undefined,
+  skipped_files: undefined,
+  renamed_items: undefined,
+  outputs: undefined,
+  integrity_issues: undefined,
+  nestedPending: null,
+  processedBytes: null,
+  totalBytes: null,
   elapsed_ms: undefined,
   password_source: null,
 };
@@ -291,6 +535,7 @@ export const REQUEUE: Partial<Task> = {
 export const EMPTY_COUNTS: LiveCounts = {
   total: 0,
   success: 0,
+  partial_success: 0,
   skipped: 0,
   needs_password: 0,
   failed: 0,

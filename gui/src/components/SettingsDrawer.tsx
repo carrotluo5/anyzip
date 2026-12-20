@@ -875,13 +875,36 @@ export function SettingsDrawer({
                     <option value="rename">rename（自动重命名）</option>
                     <option value="skip">skip（跳过已存在）</option>
                     <option value="overwrite">overwrite（直接覆盖）</option>
+                    <option value="overwrite_older">overwrite_older（仅覆盖较旧文件）</option>
+                    <option value="keep_larger">keep_larger（保留较大文件）</option>
+                    <option value="ask">ask（逐项询问）</option>
                   </select>
                 </div>
 
                 <div className="field-block">
-                  <label className="setting-label" htmlFor="jobs-input">
-                    并发任务数（1–8）
-                  </label>
+                  <div className="jobs-mode-head">
+                    <label className="setting-label" htmlFor="jobs-input">
+                      {settings.concurrencyMode === "auto"
+                        ? "并发调度（自动 / 上限参考）"
+                        : "并发任务数（1–8）"}
+                    </label>
+                    <div className="segmented compact">
+                      <button
+                        type="button"
+                        className={settings.concurrencyMode === "manual" ? "active" : ""}
+                        onClick={() => commitImmediate({ concurrencyMode: "manual" })}
+                      >
+                        固定
+                      </button>
+                      <button
+                        type="button"
+                        className={settings.concurrencyMode === "auto" ? "active" : ""}
+                        onClick={() => commitImmediate({ concurrencyMode: "auto" })}
+                      >
+                        自动
+                      </button>
+                    </div>
+                  </div>
                   <input
                     id="jobs-input"
                     type="number"
@@ -898,6 +921,11 @@ export function SettingsDrawer({
                     }}
                     onBlur={() => commitJobs(true)}
                   />
+                  {settings.concurrencyMode === "auto" ? (
+                    <span className="toggle-hint">
+                      自动识别 SSD/HDD 与吞吐动态调优；无法判断介质时回退此数值
+                    </span>
+                  ) : null}
                 </div>
 
                 <div className="field-block">

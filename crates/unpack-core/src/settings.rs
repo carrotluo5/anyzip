@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{ConflictPolicy, LayoutPolicy, RunConfig};
+use crate::types::{ConcurrencyMode, ConflictPolicy, LayoutPolicy, RunConfig};
 
 pub const SETTINGS_FILE_NAME: &str = "settings.json";
 
@@ -43,6 +43,9 @@ pub struct Settings {
     pub output_root: Option<PathBuf>,
     /// Concurrent archives (clamped to 1..=8 when converted to a `RunConfig`).
     pub jobs: usize,
+    /// Manual fixed concurrency or dynamic storage-aware scheduling.
+    #[serde(default)]
+    pub concurrency_mode: ConcurrencyMode,
     pub conflict: ConflictPolicy,
     pub layout: LayoutPolicy,
     /// Skip archives already extracted successfully (fingerprint store).
@@ -97,6 +100,7 @@ impl Default for Settings {
         Self {
             output_root: base.output_root,
             jobs: base.jobs,
+            concurrency_mode: base.concurrency_mode,
             conflict: base.conflict,
             layout: base.layout,
             skip_processed: base.skip_processed,
@@ -207,6 +211,7 @@ impl Settings {
             conflict: self.conflict,
             layout: self.layout,
             jobs: self.jobs.clamp(1, 8),
+            concurrency_mode: self.concurrency_mode,
             keep_broken: self.keep_broken,
             try_empty_password: self.try_empty_password,
             skip_processed: self.skip_processed,
