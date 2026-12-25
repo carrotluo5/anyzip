@@ -29,7 +29,7 @@ use std::path::Path;
 #[cfg(target_os = "windows")]
 use zip::ZipArchive;
 
-pub const DEFAULT_REPO: &str = "carrotluo5/upzip-desktop";
+pub const DEFAULT_REPO: &str = "carrotluo5/anyzip";
 pub const EVENT_UPDATE_PROGRESS: &str = "anyzip://update-progress";
 
 #[derive(Clone, Debug, Serialize)]
@@ -973,16 +973,16 @@ mod tests {
         let json = r#"{
           "version": "0.4.2",
           "pub_date": "2026-11-28T10:00:00Z",
-          "release_url": "https://github.com/carrotluo5/upzip-desktop/releases/tag/v0.4.2",
+          "release_url": "https://github.com/carrotluo5/anyzip/releases/tag/v0.4.2",
           "notes": "Bug fixes",
           "platforms": {
             "windows-x86_64": {
               "update_asset": "Anyzip-0.4.2-win-x64-update.zip",
-              "update_url": "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip-0.4.2-win-x64-update.zip",
+              "update_url": "https://github.com/carrotluo5/anyzip/releases/download/v0.4.2/Anyzip-0.4.2-win-x64-update.zip",
               "update_sha256": "abc123",
               "update_size": 12345,
               "full_asset": "Anyzip-0.4.2-win-x64-portable.zip",
-              "full_url": "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip-0.4.2-win-x64-portable.zip",
+              "full_url": "https://github.com/carrotluo5/anyzip/releases/download/v0.4.2/Anyzip-0.4.2-win-x64-portable.zip",
               "full_sha256": "def456",
               "full_size": 99999
             }
@@ -1002,17 +1002,17 @@ mod tests {
     fn github_asset_picker_prefers_update_zip_then_setup_exe_then_portable() {
         let setup_exe = GithubAsset {
             name: "Anyzip-0.5.2-win-x64-setup.exe".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-setup.exe".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-setup.exe".into(),
             size: 12000,
         };
         let portable_zip = GithubAsset {
             name: "Anyzip-0.5.2-win-x64-portable.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-portable.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-portable.zip".into(),
             size: 8000,
         };
         let update_zip = GithubAsset {
             name: "Anyzip-0.5.2-win-x64-update.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-update.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.5.2/Anyzip-0.5.2-win-x64-update.zip".into(),
             size: 5000,
         };
         let assets = vec![portable_zip.clone(), setup_exe.clone(), update_zip.clone()];
@@ -1036,22 +1036,22 @@ mod tests {
     fn github_asset_picker_macos_prefers_update_zip_then_arch_dmg_then_legacy_app_zip() {
         let arm_dmg = GithubAsset {
             name: "Anyzip-0.6.0-macos-arm64.dmg".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Anyzip-0.6.0-macos-arm64.dmg".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.6.0/Anyzip-0.6.0-macos-arm64.dmg".into(),
             size: 6_500_000,
         };
         let x64_dmg = GithubAsset {
             name: "Anyzip-0.6.0-macos-x64.dmg".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Anyzip-0.6.0-macos-x64.dmg".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.6.0/Anyzip-0.6.0-macos-x64.dmg".into(),
             size: 6_600_000,
         };
         let legacy_app_zip = GithubAsset {
             name: "Anyzip-0.5.1-macos-arm64.app.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.5.1/Anyzip-0.5.1-macos-arm64.app.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.5.1/Anyzip-0.5.1-macos-arm64.app.zip".into(),
             size: 6_200_000,
         };
         let update_zip = GithubAsset {
             name: "Anyzip-0.6.0-macos-arm64-update.zip".into(),
-            browser_download_url: "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.6.0/Anyzip-0.6.0-macos-arm64-update.zip".into(),
+            browser_download_url: "https://github.com/carrotluo5/anyzip/releases/download/v0.6.0/Anyzip-0.6.0-macos-arm64-update.zip".into(),
             size: 6_100_000,
         };
 
@@ -1075,7 +1075,7 @@ mod tests {
     #[test]
     fn allowed_url_check_blocks_untrusted_hosts_and_repos() {
         assert!(is_allowed_github_url(
-            "https://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip.zip",
+            "https://github.com/carrotluo5/anyzip/releases/download/v0.4.2/Anyzip.zip",
             DEFAULT_REPO,
             None
         ));
@@ -1085,7 +1085,7 @@ mod tests {
             None
         ));
         assert!(!is_allowed_github_url(
-            "http://github.com/carrotluo5/upzip-desktop/releases/download/v0.4.2/Anyzip.zip",
+            "http://github.com/carrotluo5/anyzip/releases/download/v0.4.2/Anyzip.zip",
             DEFAULT_REPO,
             None
         ));
@@ -1095,7 +1095,7 @@ mod tests {
             None
         ));
         assert!(!is_allowed_github_url(
-            "https://evil.com/github.com/carrotluo5/upzip-desktop",
+            "https://evil.com/github.com/carrotluo5/anyzip",
             DEFAULT_REPO,
             None
         ));

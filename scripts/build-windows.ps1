@@ -69,7 +69,7 @@ if ($LASTEXITCODE -ne 0) { Fail "sync:binaries 失败（检查 binaries\ 下文�
 $ver = (Select-String -Path "$Root\Cargo.toml" -Pattern '^\s*version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 if (-not $ver) { Fail "无法从 Cargo.toml 读取 workspace.package.version" }
 
-$repoSlug = "carrotluo5/upzip-desktop"
+$repoSlug = "carrotluo5/anyzip"
 $tagName = "v$ver"
 
 if ($Portable) {

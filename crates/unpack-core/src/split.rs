@@ -259,6 +259,26 @@ pub struct VolumeEntry {
     pub index: u32,
     pub path: PathBuf,
     pub size: u64,
+    /// True when this individual volume is an SSEFE container (`.enc`).
+    pub encrypted: bool,
+}
+
+/// True when an encrypted volume set and a plain volume set for the same family
+/// are complementary: the encrypted set supplies volume 1, the plain set lacks
+/// volume 1, and no volume index exists in both sets.
+///
+/// This allows mixed-encryption archives (e.g. `3374.7z.001.enc` + `3374.7z.002`
+/// + `3374.7z.003`) to merge cleanly while keeping overlapping or plain-first
+/// families strictly isolated.
+fn should_merge_mixed_encryption(
+    enc_indices: &HashSet<u32>,
+    plain_indices: &HashSet<u32>,
+) -> bool {
+    !enc_indices.is_empty()
+        && !plain_indices.is_empty()
+        && enc_indices.contains(&1)
+        && !plain_indices.contains(&1)
+        && enc_indices.is_disjoint(plain_indices)
 }
 
 /// A complete family discovered in one directory.
@@ -268,7 +288,7 @@ pub struct SplitFamily {
     pub style: SplitStyle,
     /// Family key (3138.7z, x.rar, foo.zip).
     pub base: String,
-    /// True when every volume is an SSEFE container.
+    /// True when at least one volume (including volume 1 in mixed families) is an SSEFE container.
     pub encrypted: bool,
     /// Volumes sorted by index (may start above 1 when the first one is missing).
     pub volumes: Vec<VolumeEntry>,
@@ -289,13 +309,35 @@ impl SplitFamily {
         self.volumes.len()
     }
 
+    pub fn encrypted_volume_count(&self) -> usize {
+        self.volumes.iter().filter(|v| v.encrypted).count()
+    }
+
+    pub fn plain_volume_count(&self) -> usize {
+        self.volumes.iter().filter(|v| !v.encrypted).count()
+    }
+
+    pub fn is_mixed_encryption(&self) -> bool {
+        self.volumes.iter().any(|v| v.encrypted) && self.volumes.iter().any(|v| !v.encrypted)
+    }
+
     /// Short human readable summary used in detection notes and errors.
     pub fn describe(&self) -> String {
-        format!(
-            "分卷压缩包（{} 卷，合计 {}）",
-            self.volumes.len(),
-            crate::util::human_bytes(self.total_bytes)
-        )
+        if self.is_mixed_encryption() {
+            format!(
+                "混合加密分卷压缩包（{} 卷：{} 加密 + {} 普通，合计 {}）",
+                self.volumes.len(),
+                self.encrypted_volume_count(),
+                self.plain_volume_count(),
+                crate::util::human_bytes(self.total_bytes)
+            )
+        } else {
+            format!(
+                "分卷压缩包（{} 卷，合计 {}）",
+                self.volumes.len(),
+                crate::util::human_bytes(self.total_bytes)
+            )
+        }
     }
 
     /// Expected first-volume name, used when the user dragged a later volume only.
@@ -321,7 +363,17 @@ impl SplitFamily {
         }
         let present: HashSet<u32> = self.volumes.iter().map(|v| v.index).collect();
         let missing_idx = (2..=max_idx).find(|idx| !present.contains(idx))?;
-        let enc = if self.encrypted { ".enc" } else { "" };
+        let enc = if self.encrypted
+            && self
+                .volumes
+                .iter()
+                .filter(|v| v.index >= 2)
+                .all(|v| v.encrypted)
+        {
+            ".enc"
+        } else {
+            ""
+        };
         let stem = self.stem();
         let name = match self.style {
             SplitStyle::LegacyZip => {
@@ -430,9 +482,12 @@ impl SplitFamily {
 
 /// Discover the whole family that path belongs to by scanning its directory.
 ///
-/// Only volumes with the same family key and the same encrypted flag are
-/// collected: plain siblings next to .enc volumes (a previous manual decryption)
-/// must not be mixed into an encrypted family.
+/// Volumes with the same family key and matching encryption are always
+/// collected. When an encrypted set contains volume 1 and a plain set for the
+/// same family lacks volume 1 with disjoint indices (e.g. `3374.7z.001.enc` +
+/// `3374.7z.002` + `3374.7z.003`), they merge into a single mixed-encryption
+/// family. Overlapping plain and `.enc` sets (a previous manual decryption)
+/// remain isolated.
 ///
 /// For legacy `.rar`/`.zip` primaries (`foo.rar`, `foo.zip`), returns `None` when
 /// no `.r00`/`.z01`-style continuation exists in the directory so ordinary single
@@ -446,9 +501,13 @@ pub fn discover(path: &Path) -> Option<SplitFamily> {
 
     if let Some(probe) = parse_volume_name(name) {
         let legacy = matches!(probe.style, SplitStyle::LegacyRar | SplitStyle::LegacyZip);
-        let mut base = probe.base.clone();
-        let mut volumes: Vec<VolumeEntry> = Vec::new();
-        let mut seen: HashSet<u32> = HashSet::new();
+        let mut enc_base = probe.base.clone();
+        let mut plain_base = probe.base.clone();
+        let mut enc_vols: Vec<VolumeEntry> = Vec::new();
+        let mut enc_seen: HashSet<u32> = HashSet::new();
+        let mut plain_vols: Vec<VolumeEntry> = Vec::new();
+        let mut plain_seen: HashSet<u32> = HashSet::new();
+
         if let Ok(rd) = fs::read_dir(&dir) {
             for entry in rd.flatten() {
                 let file_name = entry.file_name();
@@ -459,16 +518,21 @@ pub fn discover(path: &Path) -> Option<SplitFamily> {
                     if !candidate.base.eq_ignore_ascii_case(&probe.base)
                         || candidate.kind != probe.kind
                         || candidate.style != probe.style
-                        || candidate.encrypted != probe.encrypted
                     {
                         continue;
                     }
+                    let (vols, seen) = if candidate.encrypted {
+                        (&mut enc_vols, &mut enc_seen)
+                    } else {
+                        (&mut plain_vols, &mut plain_seen)
+                    };
                     if seen.insert(candidate.index) {
                         let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                        volumes.push(VolumeEntry {
+                        vols.push(VolumeEntry {
                             index: candidate.index,
                             path: entry.path(),
                             size,
+                            encrypted: candidate.encrypted,
                         });
                     }
                 } else if legacy {
@@ -477,37 +541,62 @@ pub fn discover(path: &Path) -> Option<SplitFamily> {
                         if p_base.eq_ignore_ascii_case(&probe.base)
                             && p_kind == probe.kind
                             && p_style == probe.style
-                            && p_enc == probe.encrypted
-                            && seen.insert(1)
                         {
-                            // Prefer primary file's exact base casing for stem/naming.
-                            base = p_base;
-                            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                            volumes.push(VolumeEntry {
-                                index: 1,
-                                path: entry.path(),
-                                size,
-                            });
+                            let (base_slot, vols, seen) = if p_enc {
+                                (&mut enc_base, &mut enc_vols, &mut enc_seen)
+                            } else {
+                                (&mut plain_base, &mut plain_vols, &mut plain_seen)
+                            };
+                            if seen.insert(1) {
+                                // Prefer primary file's exact base casing for stem/naming.
+                                *base_slot = p_base;
+                                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                                vols.push(VolumeEntry {
+                                    index: 1,
+                                    path: entry.path(),
+                                    size,
+                                    encrypted: p_enc,
+                                });
+                            }
                         }
                     }
                 }
             }
         }
-        if !seen.contains(&probe.index) {
-            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            volumes.push(VolumeEntry {
-                index: probe.index,
-                path: path.to_path_buf(),
-                size,
-            });
+        {
+            let (vols, seen) = if probe.encrypted {
+                (&mut enc_vols, &mut enc_seen)
+            } else {
+                (&mut plain_vols, &mut plain_seen)
+            };
+            if !seen.contains(&probe.index) {
+                let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+                vols.push(VolumeEntry {
+                    index: probe.index,
+                    path: path.to_path_buf(),
+                    size,
+                    encrypted: probe.encrypted,
+                });
+                seen.insert(probe.index);
+            }
         }
+
+        let (base, encrypted, mut volumes) =
+            if should_merge_mixed_encryption(&enc_seen, &plain_seen) {
+                enc_vols.extend(plain_vols);
+                (enc_base, true, enc_vols)
+            } else if probe.encrypted {
+                (enc_base, true, enc_vols)
+            } else {
+                (plain_base, false, plain_vols)
+            };
         volumes.sort_by_key(|v| v.index);
         let total_bytes = volumes.iter().map(|v| v.size).sum();
         return Some(SplitFamily {
             kind: probe.kind,
             style: probe.style,
             base,
-            encrypted: probe.encrypted,
+            encrypted,
             volumes,
             total_bytes,
             dir,
@@ -515,45 +604,80 @@ pub fn discover(path: &Path) -> Option<SplitFamily> {
     }
 
     let (base, kind, style, encrypted) = parse_legacy_primary(name)?;
-    let mut continuations: Vec<VolumeEntry> = Vec::new();
-    let mut seen: HashSet<u32> = HashSet::new();
+    let mut enc_cont: Vec<VolumeEntry> = Vec::new();
+    let mut enc_seen: HashSet<u32> = HashSet::new();
+    let mut plain_cont: Vec<VolumeEntry> = Vec::new();
+    let mut plain_seen: HashSet<u32> = HashSet::new();
+    let mut plain_has_primary = !encrypted;
     if let Ok(rd) = fs::read_dir(&dir) {
         for entry in rd.flatten() {
             let file_name = entry.file_name();
             let Some(file_name) = file_name.to_str() else {
                 continue;
             };
-            let Some(candidate) = parse_volume_name(file_name) else {
-                continue;
-            };
-            if candidate.style != style
-                || candidate.kind != kind
-                || candidate.encrypted != encrypted
-                || !candidate.base.eq_ignore_ascii_case(&base)
-            {
-                continue;
-            }
-            if seen.insert(candidate.index) {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                continuations.push(VolumeEntry {
-                    index: candidate.index,
-                    path: entry.path(),
-                    size,
-                });
+            if let Some(candidate) = parse_volume_name(file_name) {
+                if candidate.style != style
+                    || candidate.kind != kind
+                    || !candidate.base.eq_ignore_ascii_case(&base)
+                {
+                    continue;
+                }
+                let (vols, seen) = if candidate.encrypted {
+                    (&mut enc_cont, &mut enc_seen)
+                } else {
+                    (&mut plain_cont, &mut plain_seen)
+                };
+                if seen.insert(candidate.index) {
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    vols.push(VolumeEntry {
+                        index: candidate.index,
+                        path: entry.path(),
+                        size,
+                        encrypted: candidate.encrypted,
+                    });
+                }
+            } else if encrypted {
+                if let Some((p_base, p_kind, p_style, p_enc)) = parse_legacy_primary(file_name) {
+                    if !p_enc
+                        && p_kind == kind
+                        && p_style == style
+                        && p_base.eq_ignore_ascii_case(&base)
+                    {
+                        plain_has_primary = true;
+                    }
+                }
             }
         }
     }
-    if continuations.is_empty() {
-        return None;
-    }
 
-    let mut volumes = continuations;
     let primary_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    volumes.push(VolumeEntry {
+    let primary_entry = VolumeEntry {
         index: 1,
         path: path.to_path_buf(),
         size: primary_size,
-    });
+        encrypted,
+    };
+
+    let mut volumes = if encrypted {
+        enc_seen.insert(1);
+        if !plain_has_primary && should_merge_mixed_encryption(&enc_seen, &plain_seen) {
+            let mut merged = enc_cont;
+            merged.extend(plain_cont);
+            merged.push(primary_entry);
+            merged
+        } else if !enc_cont.is_empty() {
+            enc_cont.push(primary_entry);
+            enc_cont
+        } else {
+            return None;
+        }
+    } else if !plain_cont.is_empty() {
+        plain_cont.push(primary_entry);
+        plain_cont
+    } else {
+        return None;
+    };
+
     volumes.sort_by_key(|v| v.index);
     let total_bytes = volumes.iter().map(|v| v.size).sum();
     Some(SplitFamily {
@@ -569,22 +693,27 @@ pub fn discover(path: &Path) -> Option<SplitFamily> {
 
 /// Build a split family from entries that ALL belong to one split family,
 /// including incomplete families missing their first/primary volume (e.g.
-/// `[group.7z.002, group.7z.003]` or `[demo.z01]`).
+/// `[group.7z.002, group.7z.003]` or `[demo.z01]`) and complementary
+/// mixed-encryption sets (e.g. `[3374.7z.001.enc, 3374.7z.002, 3374.7z.003]`).
 ///
-/// Rejects ordinary multi-file directories, mixed families, subdirectories,
-/// symlinks, and standalone `.zip`/`.rar` files without any continuation volume.
+/// Rejects ordinary multi-file directories, mixed families, overlapping plain
+/// and encrypted sets, subdirectories, symlinks, and standalone `.zip`/`.rar`
+/// files without any continuation volume.
 pub fn family_from_entries_any(entries: &[PathBuf]) -> Option<SplitFamily> {
     if entries.is_empty() {
         return None;
     }
     let mut kind: Option<SplitKind> = None;
     let mut style: Option<SplitStyle> = None;
-    let mut base = String::new();
-    let mut encrypted = false;
+    let mut base_lower = String::new();
+    let mut enc_base: Option<String> = None;
+    let mut plain_base: Option<String> = None;
     let mut dir: Option<PathBuf> = None;
     let mut dir_key: Option<PathBuf> = None;
-    let mut volumes: Vec<VolumeEntry> = Vec::new();
-    let mut seen_indices: HashSet<u32> = HashSet::new();
+    let mut enc_vols: Vec<VolumeEntry> = Vec::new();
+    let mut enc_seen: HashSet<u32> = HashSet::new();
+    let mut plain_vols: Vec<VolumeEntry> = Vec::new();
+    let mut plain_seen: HashSet<u32> = HashSet::new();
     let mut has_continuation = false;
     let mut primaries: Vec<(String, SplitKind, SplitStyle, bool, &PathBuf)> = Vec::new();
 
@@ -614,25 +743,32 @@ pub fn family_from_entries_any(entries: &[PathBuf]) -> Option<SplitFamily> {
                 (None, None) => {
                     kind = Some(parsed.kind);
                     style = Some(parsed.style);
-                    base = parsed.base.clone();
-                    encrypted = parsed.encrypted;
+                    base_lower = parsed.base.to_ascii_lowercase();
                 }
                 (Some(k), Some(s)) => {
                     if parsed.kind != k
                         || parsed.style != s
-                        || !parsed.base.eq_ignore_ascii_case(&base)
-                        || parsed.encrypted != encrypted
+                        || !parsed.base.eq_ignore_ascii_case(&base_lower)
                     {
                         return None;
                     }
                 }
                 _ => return None,
             }
-            if seen_indices.insert(parsed.index) {
-                volumes.push(VolumeEntry {
+            let (base_slot, vols, seen) = if parsed.encrypted {
+                (&mut enc_base, &mut enc_vols, &mut enc_seen)
+            } else {
+                (&mut plain_base, &mut plain_vols, &mut plain_seen)
+            };
+            if base_slot.is_none() {
+                *base_slot = Some(parsed.base.clone());
+            }
+            if seen.insert(parsed.index) {
+                vols.push(VolumeEntry {
                     index: parsed.index,
                     path: path.clone(),
                     size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                    encrypted: parsed.encrypted,
                 });
             }
         } else if let Some((p_base, p_kind, p_style, p_enc)) = parse_legacy_primary(name) {
@@ -648,22 +784,37 @@ pub fn family_from_entries_any(entries: &[PathBuf]) -> Option<SplitFamily> {
     let kind = kind?;
     let style = style?;
     for (p_base, p_kind, p_style, p_enc, path) in primaries {
-        if p_kind != kind
-            || p_style != style
-            || p_enc != encrypted
-            || !p_base.eq_ignore_ascii_case(&base)
-        {
+        if p_kind != kind || p_style != style || !p_base.eq_ignore_ascii_case(&base_lower) {
             return None;
         }
-        base = p_base;
-        if seen_indices.insert(1) {
-            volumes.push(VolumeEntry {
+        let (base_slot, vols, seen) = if p_enc {
+            (&mut enc_base, &mut enc_vols, &mut enc_seen)
+        } else {
+            (&mut plain_base, &mut plain_vols, &mut plain_seen)
+        };
+        *base_slot = Some(p_base);
+        if seen.insert(1) {
+            vols.push(VolumeEntry {
                 index: 1,
                 path: path.clone(),
                 size: fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+                encrypted: p_enc,
             });
         }
     }
+
+    let (base, encrypted, mut volumes) = match (!enc_vols.is_empty(), !plain_vols.is_empty()) {
+        (true, true) => {
+            if !should_merge_mixed_encryption(&enc_seen, &plain_seen) {
+                return None;
+            }
+            enc_vols.extend(plain_vols);
+            (enc_base.or(plain_base).unwrap_or(base_lower), true, enc_vols)
+        }
+        (true, false) => (enc_base.unwrap_or(base_lower), true, enc_vols),
+        (false, true) => (plain_base.unwrap_or(base_lower), false, plain_vols),
+        (false, false) => return None,
+    };
 
     volumes.sort_by_key(|v| v.index);
     if volumes.is_empty() {
@@ -880,14 +1031,25 @@ impl SplitIndex {
         stamp: Option<u128>,
         entries: &[(PathBuf, u64)],
     ) {
+        #[derive(Default)]
+        struct Bucket {
+            base: Option<String>,
+            volumes: Vec<VolumeEntry>,
+            seen: HashSet<u32>,
+            has_continuation: bool,
+        }
+
+        #[derive(Default)]
+        struct BaseGroup {
+            plain: Bucket,
+            enc: Bucket,
+        }
+
         if !self.scanned_dirs.insert(dir_key.clone()) {
             return;
         }
         self.dir_stamps.insert(dir_key.clone(), stamp);
-        let mut continuations: HashMap<(String, SplitKind, SplitStyle, bool), (String, Vec<VolumeEntry>, HashSet<u32>)> =
-            HashMap::new();
-        let mut legacy_primaries: HashMap<(String, SplitKind, SplitStyle, bool), (String, VolumeEntry)> =
-            HashMap::new();
+        let mut groups: HashMap<(String, SplitKind, SplitStyle), BaseGroup> = HashMap::new();
 
         for (path, size) in entries {
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -900,60 +1062,94 @@ impl SplitIndex {
                     candidate.base.to_ascii_lowercase(),
                     candidate.kind,
                     candidate.style,
-                    candidate.encrypted,
                 );
-                let entry = continuations.entry(key).or_insert_with(|| {
-                    (candidate.base.clone(), Vec::new(), HashSet::new())
-                });
-                if entry.2.insert(candidate.index) {
-                    entry.1.push(VolumeEntry {
+                let group = groups.entry(key).or_default();
+                let bucket = if candidate.encrypted {
+                    &mut group.enc
+                } else {
+                    &mut group.plain
+                };
+                bucket.has_continuation = true;
+                if bucket.base.is_none() {
+                    bucket.base = Some(candidate.base.clone());
+                }
+                if bucket.seen.insert(candidate.index) {
+                    bucket.volumes.push(VolumeEntry {
                         index: candidate.index,
                         path: path.clone(),
                         size: *size,
+                        encrypted: candidate.encrypted,
                     });
                 }
             } else if let Some((p_base, p_kind, p_style, p_enc)) = parse_legacy_primary(file_name) {
-                let key = (p_base.to_ascii_lowercase(), p_kind, p_style, p_enc);
-                legacy_primaries.entry(key).or_insert_with(|| {
-                    (
-                        p_base,
-                        VolumeEntry {
-                            index: 1,
-                            path: path.clone(),
-                            size: *size,
-                        },
-                    )
-                });
+                let key = (p_base.to_ascii_lowercase(), p_kind, p_style);
+                let group = groups.entry(key).or_default();
+                let bucket = if p_enc {
+                    &mut group.enc
+                } else {
+                    &mut group.plain
+                };
+                bucket.base = Some(p_base);
+                if bucket.seen.insert(1) {
+                    bucket.volumes.push(VolumeEntry {
+                        index: 1,
+                        path: path.clone(),
+                        size: *size,
+                        encrypted: p_enc,
+                    });
+                }
             }
         }
 
-        for ((base_lower, kind, style, encrypted), (mut base, mut volumes, mut seen)) in
-            continuations
-        {
-            if matches!(style, SplitStyle::LegacyRar | SplitStyle::LegacyZip) {
-                let key = (base_lower.clone(), kind, style, encrypted);
-                if let Some((p_base, primary)) = legacy_primaries.remove(&key) {
-                    if seen.insert(1) {
-                        base = p_base;
-                        volumes.push(primary);
-                    }
-                }
+        for ((base_lower, kind, style), group) in groups {
+            let any_cont = group.plain.has_continuation || group.enc.has_continuation;
+            if any_cont && should_merge_mixed_encryption(&group.enc.seen, &group.plain.seen) {
+                let mut volumes = group.enc.volumes;
+                volumes.extend(group.plain.volumes);
+                volumes.sort_by_key(|v| v.index);
+                let total_bytes = volumes.iter().map(|v| v.size).sum();
+                let base = group
+                    .enc
+                    .base
+                    .or(group.plain.base)
+                    .unwrap_or_else(|| base_lower.clone());
+                let fam_key = (dir_key.clone(), base_lower, kind, style, true);
+                self.families.insert(
+                    fam_key,
+                    Arc::new(SplitFamily {
+                        kind,
+                        style,
+                        base,
+                        encrypted: true,
+                        volumes,
+                        total_bytes,
+                        dir: dir.to_path_buf(),
+                    }),
+                );
+                continue;
             }
-            volumes.sort_by_key(|v| v.index);
-            let total_bytes = volumes.iter().map(|v| v.size).sum();
-            let fam_key = (dir_key.clone(), base_lower, kind, style, encrypted);
-            self.families.insert(
-                fam_key,
-                Arc::new(SplitFamily {
-                    kind,
-                    style,
-                    base,
-                    encrypted,
-                    volumes,
-                    total_bytes,
-                    dir: dir.to_path_buf(),
-                }),
-            );
+
+            for (encrypted, mut bucket) in [(false, group.plain), (true, group.enc)] {
+                if !bucket.has_continuation || bucket.volumes.is_empty() {
+                    continue;
+                }
+                bucket.volumes.sort_by_key(|v| v.index);
+                let total_bytes = bucket.volumes.iter().map(|v| v.size).sum();
+                let base = bucket.base.unwrap_or_else(|| base_lower.clone());
+                let fam_key = (dir_key.clone(), base_lower.clone(), kind, style, encrypted);
+                self.families.insert(
+                    fam_key,
+                    Arc::new(SplitFamily {
+                        kind,
+                        style,
+                        base,
+                        encrypted,
+                        volumes: bucket.volumes,
+                        total_bytes,
+                        dir: dir.to_path_buf(),
+                    }),
+                );
+            }
         }
     }
 
@@ -1002,14 +1198,36 @@ impl SplitIndex {
         }
         let name = path.file_name()?.to_str()?;
         if let Some(parsed) = parse_volume_name(name) {
+            let base_lower = parsed.base.to_ascii_lowercase();
             let key = (
                 dir_key.to_path_buf(),
-                parsed.base.to_ascii_lowercase(),
+                base_lower.clone(),
                 parsed.kind,
                 parsed.style,
                 parsed.encrypted,
             );
-            return self.families.get(&key).cloned();
+            if let Some(fam) = self.families.get(&key) {
+                return Some(Arc::clone(fam));
+            }
+            if !parsed.encrypted {
+                let enc_key = (
+                    dir_key.to_path_buf(),
+                    base_lower,
+                    parsed.kind,
+                    parsed.style,
+                    true,
+                );
+                if let Some(fam) = self.families.get(&enc_key) {
+                    if fam
+                        .volumes
+                        .iter()
+                        .any(|v| v.index == parsed.index && !v.encrypted)
+                    {
+                        return Some(Arc::clone(fam));
+                    }
+                }
+            }
+            return None;
         }
         let (base, kind, style, encrypted) = parse_legacy_primary(name)?;
         let key = (
@@ -1059,36 +1277,82 @@ pub fn group_inputs(files: &[PathBuf]) -> Vec<PathBuf> {
     }
 
     let mut dir_cache: HashMap<PathBuf, String> = HashMap::new();
-    let mut parsed: Vec<Option<(String, u32)>> = Vec::with_capacity(files.len());
-    let mut legacy_active_keys: HashSet<String> = HashSet::new();
+    let mut parsed: Vec<Option<(String, bool, u32)>> = Vec::with_capacity(files.len());
+    let mut legacy_active_keys: HashSet<(String, bool)> = HashSet::new();
+    let mut plain_legacy_primaries: HashSet<String> = HashSet::new();
 
     for file in files {
-        if let Some((key, index, is_legacy)) = volume_family_key_cached(file, &mut dir_cache) {
+        if let Some((base_key, encrypted, index, is_legacy)) =
+            volume_family_key_cached(file, &mut dir_cache)
+        {
             if is_legacy {
-                legacy_active_keys.insert(key.clone());
+                legacy_active_keys.insert((base_key.clone(), encrypted));
             }
-            parsed.push(Some((key, index)));
+            parsed.push(Some((base_key, encrypted, index)));
         } else {
+            if let Some((base_key, false)) = legacy_primary_family_key_cached(file, &mut dir_cache)
+            {
+                plain_legacy_primaries.insert(base_key);
+            }
             parsed.push(None);
         }
     }
 
     // Bind `<stem>.rar` / `<stem>.zip` primaries into any active legacy family present
-    // in the same batch so `[foo.z01, foo.zip]` collapses into `[foo.zip]`.
+    // in the same batch so `[foo.z01, foo.zip]` collapses into `[foo.zip]`, and
+    // `[foo.z01, foo.zip.enc]` (when no plain `foo.zip` exists) can merge below.
     for (file, slot) in files.iter().zip(parsed.iter_mut()) {
         if slot.is_none() {
-            if let Some(key) = legacy_primary_family_key_cached(file, &mut dir_cache) {
-                if legacy_active_keys.contains(&key) {
-                    *slot = Some((key, 1));
+            if let Some((base_key, p_enc)) = legacy_primary_family_key_cached(file, &mut dir_cache)
+            {
+                if legacy_active_keys.contains(&(base_key.clone(), p_enc))
+                    || (p_enc
+                        && legacy_active_keys.contains(&(base_key.clone(), false))
+                        && !plain_legacy_primaries.contains(&base_key))
+                {
+                    *slot = Some((base_key, p_enc, 1));
                 }
             }
         }
     }
 
-    let mut families: HashMap<String, FamilyInfo> = HashMap::new();
+    // Merge complementary mixed-encryption sets: encrypted group has index 1,
+    // plain group lacks index 1, and volume indices are disjoint.
+    let mut indices_by_base: HashMap<String, (HashSet<u32>, HashSet<u32>)> = HashMap::new();
+    for slot in &parsed {
+        let Some((base_key, encrypted, index)) = slot else {
+            continue;
+        };
+        let entry = indices_by_base.entry(base_key.clone()).or_default();
+        if *encrypted {
+            entry.0.insert(*index);
+        } else {
+            entry.1.insert(*index);
+        }
+    }
+    let merged_bases: HashSet<String> = indices_by_base
+        .into_iter()
+        .filter_map(|(base_key, (enc_idx, plain_idx))| {
+            should_merge_mixed_encryption(&enc_idx, &plain_idx).then_some(base_key)
+        })
+        .collect();
+    if !merged_bases.is_empty() {
+        for slot in &mut parsed {
+            if let Some((base_key, encrypted, _)) = slot {
+                if !*encrypted && merged_bases.contains(base_key) {
+                    *encrypted = true;
+                }
+            }
+        }
+    }
+
+    let mut families: HashMap<(String, bool), FamilyInfo> = HashMap::new();
     for (file, parsed) in files.iter().zip(&parsed) {
-        let Some((key, index)) = parsed else { continue };
-        let info = families.entry(key.clone()).or_insert_with(|| FamilyInfo {
+        let Some((base_key, encrypted, index)) = parsed else {
+            continue;
+        };
+        let key = (base_key.clone(), *encrypted);
+        let info = families.entry(key).or_insert_with(|| FamilyInfo {
             first: None,
             lowest: (*index, file.clone()),
         });
@@ -1101,14 +1365,15 @@ pub fn group_inputs(files: &[PathBuf]) -> Vec<PathBuf> {
     }
 
     let mut out: Vec<PathBuf> = Vec::new();
-    let mut emitted: HashSet<String> = HashSet::new();
+    let mut emitted: HashSet<(String, bool)> = HashSet::new();
     for (file, parsed) in files.iter().zip(&parsed) {
         match parsed {
             None => out.push(file.clone()),
-            Some((key, _)) => {
+            Some((base_key, encrypted, _)) => {
+                let key = (base_key.clone(), *encrypted);
                 if emitted.insert(key.clone()) {
                     let representative = families
-                        .get(key)
+                        .get(&key)
                         .map(|info| info.first.clone().unwrap_or_else(|| info.lowest.1.clone()))
                         .unwrap_or_else(|| file.clone());
                     out.push(representative);
@@ -1135,19 +1400,19 @@ fn cached_family_dir(file: &Path, cache: &mut HashMap<PathBuf, String>) -> Strin
 fn volume_family_key_cached(
     file: &Path,
     dir_cache: &mut HashMap<PathBuf, String>,
-) -> Option<(String, u32, bool)> {
+) -> Option<(String, bool, u32, bool)> {
     let name = file.file_name()?.to_str()?;
     let parsed = parse_volume_name(name)?;
     let is_legacy = matches!(parsed.style, SplitStyle::LegacyRar | SplitStyle::LegacyZip);
     Some((
         format!(
-            "{}|{:?}|{:?}|{}|{}",
+            "{}|{:?}|{:?}|{}",
             parsed.base.to_ascii_lowercase(),
             parsed.kind,
             parsed.style,
-            parsed.encrypted,
             cached_family_dir(file, dir_cache)
         ),
+        parsed.encrypted,
         parsed.index,
         is_legacy,
     ))
@@ -1156,16 +1421,18 @@ fn volume_family_key_cached(
 fn legacy_primary_family_key_cached(
     file: &Path,
     dir_cache: &mut HashMap<PathBuf, String>,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     let name = file.file_name()?.to_str()?;
     let (base, kind, style, encrypted) = parse_legacy_primary(name)?;
-    Some(format!(
-        "{}|{:?}|{:?}|{}|{}",
-        base.to_ascii_lowercase(),
-        kind,
-        style,
+    Some((
+        format!(
+            "{}|{:?}|{:?}|{}",
+            base.to_ascii_lowercase(),
+            kind,
+            style,
+            cached_family_dir(file, dir_cache)
+        ),
         encrypted,
-        cached_family_dir(file, dir_cache)
     ))
 }
 
@@ -1672,5 +1939,219 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_a);
         let _ = fs::remove_dir_all(&dir_b);
+    }
+
+    #[test]
+    fn discover_merges_mixed_encryption_split_from_encrypted_first_or_plain_continuation() {
+        let dir = temp_dir("mixed-discover");
+        let v1 = dir.join("3374.7z.001.enc");
+        let v2 = dir.join("3374.7z.002");
+        let v3 = dir.join("3374.7z.003");
+        fs::write(&v1, b"1111").unwrap();
+        fs::write(&v2, b"22222").unwrap();
+        fs::write(&v3, b"333333").unwrap();
+
+        let from_enc = discover(&v1).unwrap();
+        let from_plain = discover(&v2).unwrap();
+        assert_eq!(from_enc.family_id(), from_plain.family_id());
+        assert_eq!(from_enc.volume_count(), 3);
+        assert_eq!(from_enc.total_bytes, 15);
+        assert!(from_enc.encrypted);
+        assert!(from_enc.is_mixed_encryption());
+        assert_eq!(from_enc.encrypted_volume_count(), 1);
+        assert_eq!(from_enc.plain_volume_count(), 2);
+        assert!(!from_enc.missing_first());
+        assert_eq!(from_enc.first().unwrap().path, v1);
+        assert!(from_enc.volumes[0].encrypted);
+        assert!(from_enc.volumes[1..].iter().all(|v| !v.encrypted));
+        assert!(from_enc.describe().contains("混合加密"));
+        assert!(from_enc.describe().contains("1 加密 + 2 普通"));
+
+        let info = from_enc.to_group_info();
+        assert_eq!(info.volumes.len(), 3);
+        assert_eq!(info.total_bytes, 15);
+        assert!(!info.missing_first);
+        assert_eq!(info.missing_hint, None);
+
+        let info_from_plain = from_plain.to_group_info();
+        assert_eq!(info_from_plain.family_id, info.family_id);
+        assert_eq!(info_from_plain.volumes.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_merges_mixed_legacy_zip_and_rar_and_preserves_isolation_when_plain_primary_exists() {
+        let dir = temp_dir("mixed-legacy");
+        let zip_enc = dir.join("foo.zip.enc");
+        let z01 = dir.join("foo.z01");
+        fs::write(&zip_enc, b"enc1").unwrap();
+        fs::write(&z01, b"z01").unwrap();
+
+        let from_enc_primary = discover(&zip_enc).unwrap();
+        let from_z01 = discover(&z01).unwrap();
+        assert_eq!(from_enc_primary.family_id(), from_z01.family_id());
+        assert_eq!(from_enc_primary.volume_count(), 2);
+        assert!(from_enc_primary.is_mixed_encryption());
+        assert_eq!(from_enc_primary.first().unwrap().path, zip_enc);
+
+        let rar_enc = dir.join("bar.rar.enc");
+        let r00 = dir.join("bar.r00");
+        fs::write(&rar_enc, b"encr").unwrap();
+        fs::write(&r00, b"r00").unwrap();
+        let rar_fam = discover(&rar_enc).unwrap();
+        assert_eq!(rar_fam.volume_count(), 2);
+        assert!(rar_fam.is_mixed_encryption());
+        assert_eq!(rar_fam.first().unwrap().path, rar_enc);
+
+        // Once plain `foo.zip` exists alongside `foo.z01`, `foo.zip.enc` must stay isolated.
+        let plain_zip = dir.join("foo.zip");
+        fs::write(&plain_zip, b"plain").unwrap();
+        assert!(discover(&zip_enc).is_none());
+        let plain_only = discover(&z01).unwrap();
+        assert!(!plain_only.encrypted);
+        assert_eq!(plain_only.volume_count(), 2);
+        assert_eq!(plain_only.first().unwrap().path, plain_zip);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn split_index_merges_mixed_encryption_and_keeps_overlapping_families_isolated() {
+        let dir = temp_dir("mixed-index");
+        let mut files = Vec::new();
+        for (name, body) in [
+            ("3374.7z.001.enc", b"e1".as_slice()),
+            ("3374.7z.002", b"p2".as_slice()),
+            ("3374.7z.003", b"p3".as_slice()),
+            ("bundle.7z.001", b"b1".as_slice()),
+            ("bundle.7z.002", b"b2".as_slice()),
+            ("bundle.7z.001.enc", b"be1".as_slice()),
+            ("bundle.7z.002.enc", b"be2".as_slice()),
+            ("3138.7z.001", b"x1".as_slice()),
+            ("3138.7z.002", b"x2".as_slice()),
+            ("3138.7z.003", b"x3".as_slice()),
+            ("3138.7z.004.enc", b"xe4".as_slice()),
+        ] {
+            let p = dir.join(name);
+            fs::write(&p, body).unwrap();
+            files.push(p);
+        }
+
+        let index = SplitIndex::build_for_files(&files);
+        assert_eq!(index.scanned_dir_count(), 1);
+        assert_eq!(index.family_count(), 5);
+
+        let m1 = index.lookup(&dir.join("3374.7z.001.enc")).unwrap();
+        let m2 = index.lookup(&dir.join("3374.7z.002")).unwrap();
+        assert!(Arc::ptr_eq(&m1, &m2));
+        assert_eq!(m1.volume_count(), 3);
+        assert!(m1.is_mixed_encryption());
+
+        let bp = index.lookup(&dir.join("bundle.7z.002")).unwrap();
+        let be = index.lookup(&dir.join("bundle.7z.002.enc")).unwrap();
+        assert!(!bp.encrypted && bp.volume_count() == 2);
+        assert!(be.encrypted && be.volume_count() == 2);
+
+        let p3138 = index.lookup(&dir.join("3138.7z.001")).unwrap();
+        let e3138 = index.lookup(&dir.join("3138.7z.004.enc")).unwrap();
+        assert!(!p3138.encrypted && p3138.volume_count() == 3);
+        assert!(e3138.encrypted && e3138.volume_count() == 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn group_inputs_collapses_mixed_encryption_and_keeps_overlapping_separate() {
+        let grouped = group_inputs(&[
+            PathBuf::from("/in/3374.7z.002"),
+            PathBuf::from("/in/3374.7z.001.enc"),
+            PathBuf::from("/in/3374.7z.003"),
+        ]);
+        assert_eq!(grouped, vec![PathBuf::from("/in/3374.7z.001.enc")]);
+
+        let grouped_legacy = group_inputs(&[
+            PathBuf::from("/in/foo.z01"),
+            PathBuf::from("/in/foo.zip.enc"),
+        ]);
+        assert_eq!(grouped_legacy, vec![PathBuf::from("/in/foo.zip.enc")]);
+
+        let grouped_legacy_conflict = group_inputs(&[
+            PathBuf::from("/in/foo.zip"),
+            PathBuf::from("/in/foo.z01"),
+            PathBuf::from("/in/foo.zip.enc"),
+        ]);
+        assert_eq!(
+            grouped_legacy_conflict,
+            vec![
+                PathBuf::from("/in/foo.zip"),
+                PathBuf::from("/in/foo.zip.enc"),
+            ]
+        );
+
+        let grouped_overlap = group_inputs(&[
+            PathBuf::from("/in/bundle.7z.001"),
+            PathBuf::from("/in/bundle.7z.002"),
+            PathBuf::from("/in/bundle.7z.001.enc"),
+            PathBuf::from("/in/bundle.7z.002.enc"),
+        ]);
+        assert_eq!(
+            grouped_overlap,
+            vec![
+                PathBuf::from("/in/bundle.7z.001"),
+                PathBuf::from("/in/bundle.7z.001.enc"),
+            ]
+        );
+    }
+
+    #[test]
+    fn family_from_entries_accepts_mixed_encryption_and_rejects_overlap() {
+        let dir = temp_dir("mixed-entries");
+        for name in [
+            "mix.7z.001.enc",
+            "mix.7z.001",
+            "mix.7z.002",
+            "mix.7z.003",
+            "mix.7z.003.enc",
+        ] {
+            fs::write(dir.join(name), b"x").unwrap();
+        }
+        let ok = family_from_entries(&[
+            dir.join("mix.7z.002"),
+            dir.join("mix.7z.001.enc"),
+            dir.join("mix.7z.003"),
+        ])
+        .unwrap();
+        assert_eq!(ok.volume_count(), 3);
+        assert!(ok.is_mixed_encryption());
+        assert_eq!(ok.first().unwrap().path, dir.join("mix.7z.001.enc"));
+
+        assert!(family_from_entries(&[
+            dir.join("mix.7z.001"),
+            dir.join("mix.7z.001.enc"),
+            dir.join("mix.7z.002"),
+        ])
+        .is_none());
+        assert!(family_from_entries(&[
+            dir.join("mix.7z.001"),
+            dir.join("mix.7z.002"),
+            dir.join("mix.7z.003.enc"),
+        ])
+        .is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_encryption_missing_middle_hint_expects_plain_continuation() {
+        let dir = temp_dir("mixed-gap");
+        fs::write(dir.join("3374.7z.001.enc"), b"1").unwrap();
+        fs::write(dir.join("3374.7z.003"), b"3").unwrap();
+        let fam = discover(&dir.join("3374.7z.001.enc")).unwrap();
+        assert!(fam.is_mixed_encryption());
+        assert_eq!(
+            fam.missing_continuation_hint().as_deref(),
+            Some("3374.7z.002")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

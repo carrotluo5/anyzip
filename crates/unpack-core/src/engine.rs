@@ -1157,8 +1157,18 @@ impl Engine {
                 }
                 let mut tried = out.passwords_tried;
                 if let Some(family) = &encrypted_family {
-                    // Decrypt every volume into one folder; 7-Zip then reads the
-                    // plain first volume and locates its siblings by name.
+                    if let Some(missing) = family.missing_continuation_hint() {
+                        bail!(
+                            TaskStatus::Failed,
+                            format!(
+                                "分卷压缩包缺少后续卷：{missing}（已找到 {} 卷）",
+                                family.volume_count()
+                            )
+                        );
+                    }
+                    // Decrypt encrypted volumes (and link/copy plain continuations
+                    // for mixed-encryption sets) into one folder; 7-Zip then reads
+                    // the plain first volume and locates its siblings by name.
                     let volumes_dir = plain_parent.join(format!(
                         "{}{}",
                         crate::TMP_PREFIX,
@@ -1171,13 +1181,20 @@ impl Engine {
                         );
                     }
                     volume_guard.set(volumes_dir.clone());
+                    let stage_detail = if family.is_mixed_encryption() {
+                        format!(
+                            "SSEFE v4 解密分卷（加密 {} 卷 / 普通 {} 卷，共 {} 卷）",
+                            family.encrypted_volume_count(),
+                            family.plain_volume_count(),
+                            family.volume_count()
+                        )
+                    } else {
+                        format!("SSEFE v4 解密分卷（共 {} 卷）", family.volume_count())
+                    };
                     emit(TaskEvent::TaskStage {
                         id,
                         stage: "decrypt".into(),
-                        detail: Some(format!(
-                            "SSEFE v4 解密分卷（共 {} 卷）",
-                            family.volume_count()
-                        )),
+                        detail: Some(stage_detail),
                     });
                     match self
                         .decrypt_split_family(
@@ -1297,10 +1314,17 @@ impl Engine {
                             });
                         }
                         if let Some(family) = &encrypted_family {
-                            det.notes.push(format!(
-                                "已用 Paranoia v4 明文口令解密分卷（{} 卷）",
-                                family.volume_count()
-                            ));
+                            if family.is_mixed_encryption() {
+                                det.notes.push(format!(
+                                    "已用 Paranoia v4 明文口令解密加密分卷并合并未加密续卷（共 {} 卷）",
+                                    family.volume_count()
+                                ));
+                            } else {
+                                det.notes.push(format!(
+                                    "已用 Paranoia v4 明文口令解密分卷（{} 卷）",
+                                    family.volume_count()
+                                ));
+                            }
                             if list.volumes > 0 {
                                 det.notes.push(format!("7-Zip 报告 {} 卷", list.volumes));
                             }
@@ -1676,8 +1700,27 @@ impl Engine {
                         break;
                     };
                     if let Some(family) = &encrypted_family {
-                        // Decrypt every inner volume into a temp folder; 7-Zip then
-                        // reads the plain first volume from there.
+                        if let Some(missing) = family.missing_continuation_hint() {
+                            let hint = format!("缺少后续卷：{missing}");
+                            let msg = format!(
+                                "内层分卷「{inner_name}」缺少后续卷：{missing}（已找到 {} 卷），保留外层内容",
+                                family.volume_count()
+                            );
+                            warnings.push(msg.clone());
+                            nested_stop = Some(NestedStopInfo {
+                                consumed_delta: nested_depth - 1,
+                                cause: "missing_volume".into(),
+                                reason: msg,
+                                missing_hint: Some(hint),
+                                is_split: true,
+                                expected_first_name: None,
+                            });
+                            integrity_issues = true;
+                            break;
+                        }
+                        // Decrypt every inner encrypted volume (and stage plain
+                        // continuations) into a temp folder; 7-Zip then reads
+                        // the plain first volume from there.
                         let volumes_dir = staging.join(format!(
                             "{}volumes-{}",
                             crate::TMP_PREFIX,
@@ -3032,7 +3075,10 @@ impl Engine {
     /// `volumes_dir` (plain names keep the volume suffix but lose `.enc`).
     /// The first candidate accepted by `find_ssefe_password` is used for every
     /// volume; a volume that still rejects it falls back to the remaining pool.
-    /// Returns the accepted password and the plaintext first volume path.
+    /// Decrypt encrypted volumes of a split family (and hard-link or copy
+    /// unencrypted continuation volumes for mixed-encryption sets) into
+    /// `volumes_dir`. Returns the accepted password and the plaintext first
+    /// volume path.
     #[allow(clippy::too_many_arguments)]
     async fn decrypt_split_family(
         &self,
@@ -3058,9 +3104,10 @@ impl Engine {
                 found.ok_or(SsefeError::WrongPassword)?
             }
         };
-        let total_bytes = family
+        let encrypted_total_bytes = family
             .volumes
             .iter()
+            .filter(|volume| volume.encrypted)
             .map(|volume| volume.size)
             .sum::<u64>()
             .max(1);
@@ -3071,6 +3118,41 @@ impl Engine {
                 return Err(SsefeError::Cancelled);
             }
             let plain_path = volumes_dir.join(plain_volume_file_name(&volume.path));
+            let volume_label = volume
+                .path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !volume.encrypted {
+                let current_percent = (last_percent >= 0).then_some(last_percent as u8);
+                emit(TaskEvent::TaskProgress {
+                    id,
+                    percent: current_percent,
+                    line: format!(
+                        "关联未加密分卷 {}/{}（{volume_label}）",
+                        index + 1,
+                        family.volume_count()
+                    ),
+                    processed_bytes: Some(done_bytes),
+                    total_bytes: Some(encrypted_total_bytes),
+                });
+                let staged_via_link =
+                    stage_plain_split_volume(&volume.path, &plain_path, cancel).await?;
+                if !staged_via_link {
+                    emit(TaskEvent::TaskProgress {
+                        id,
+                        percent: current_percent,
+                        line: format!(
+                            "复制未加密分卷 {}/{}（{volume_label}）",
+                            index + 1,
+                            family.volume_count()
+                        ),
+                        processed_bytes: Some(done_bytes),
+                        total_bytes: Some(encrypted_total_bytes),
+                    });
+                }
+                continue;
+            }
             // Core's decrypt_to_archive wraps the plaintext file in a ZIP; unwrap
             // it so 7-Zip sees the raw volume next to its siblings.
             let wrapper_path = volumes_dir.join(format!(
@@ -3078,17 +3160,12 @@ impl Engine {
                 crate::TMP_PREFIX,
                 Uuid::new_v4().simple()
             ));
-            let volume_label = volume
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
             loop {
                 let result = {
                     let mut on_percent = |percent: u8| {
                         let overall = (((done_bytes + volume.size * u64::from(percent) / 100)
                             * 100)
-                            / total_bytes)
+                            / encrypted_total_bytes)
                             .min(100) as u8;
                         if i16::from(overall) > last_percent {
                             last_percent = i16::from(overall);
@@ -3102,7 +3179,7 @@ impl Engine {
                                     family.volume_count()
                                 ),
                                 processed_bytes: Some(processed_b),
-                                total_bytes: Some(total_bytes),
+                                total_bytes: Some(encrypted_total_bytes),
                             });
                         }
                     };
@@ -3155,8 +3232,8 @@ impl Engine {
             id,
             percent: Some(100),
             line: "SSEFE v4 分卷解密完成".to_string(),
-            processed_bytes: Some(total_bytes),
-            total_bytes: Some(total_bytes),
+            processed_bytes: Some(encrypted_total_bytes),
+            total_bytes: Some(encrypted_total_bytes),
         });
         let plain_first = volumes_dir.join(plain_volume_file_name(&first_volume.path));
         Ok((hit, plain_first))
@@ -3275,15 +3352,94 @@ impl Engine {
     }
 }
 
-/// File name of a decrypted volume: strip the SSEFE `.enc` suffix.
+/// Stage an unencrypted continuation volume into `volumes_dir` next to
+/// decrypted `.enc` volumes. Prefers an instant zero-copy hard link (safe
+/// because 7-Zip opens it read-only and deleting `volumes_dir` only unlinks the
+/// hard link, leaving the original untouched). Falls back to a cancellable
+/// chunked copy across volumes or filesystems without hard-link support.
+/// Returns `Ok(true)` when linked, `Ok(false)` when copied.
+async fn stage_plain_split_volume(
+    src: &Path,
+    dst: &Path,
+    cancel: &CancelToken,
+) -> std::result::Result<bool, SsefeError> {
+    if cancel.is_cancelled() {
+        return Err(SsefeError::Cancelled);
+    }
+    let src_owned = src.to_path_buf();
+    let dst_owned = dst.to_path_buf();
+    let cancel_owned = cancel.clone();
+    tokio::task::spawn_blocking(move || {
+        if fs::hard_link(&src_owned, &dst_owned).is_ok() {
+            return Ok(true);
+        }
+        copy_file_cancellable(&src_owned, &dst_owned, &cancel_owned).map(|()| false)
+    })
+    .await
+    .map_err(|join_err| SsefeError::Other(format!("暂存未加密分卷线程异常终止：{join_err}")))?
+}
+
+fn copy_file_cancellable(
+    src: &Path,
+    dst: &Path,
+    cancel: &CancelToken,
+) -> std::result::Result<(), SsefeError> {
+    use std::io::{Read, Write};
+    let mut reader = fs::File::open(src).map_err(|e| {
+        SsefeError::Other(format!("无法读取未加密分卷 {}：{e}", src.display()))
+    })?;
+    let mut writer = fs::File::create(dst).map_err(|e| {
+        SsefeError::Other(format!("无法创建分卷暂存文件 {}：{e}", dst.display()))
+    })?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(SsefeError::Cancelled);
+        }
+        let n = match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                drop(writer);
+                let _ = fs::remove_file(dst);
+                return Err(SsefeError::Other(format!(
+                    "读取未加密分卷 {} 失败：{e}",
+                    src.display()
+                )));
+            }
+        };
+        if let Err(e) = writer.write_all(&buf[..n]) {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(SsefeError::Other(format!(
+                "复制未加密分卷到 {} 失败：{e}",
+                dst.display()
+            )));
+        }
+    }
+    if let Err(e) = writer.flush() {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(SsefeError::Other(format!(
+            "写入分卷暂存文件 {} 失败：{e}",
+            dst.display()
+        )));
+    }
+    Ok(())
+}
+
+/// File name of a decrypted volume: strip the SSEFE `.enc` suffix case-insensitively.
 fn plain_volume_file_name(path: &Path) -> String {
     let name = path
         .file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_default();
-    match name.strip_suffix(".enc") {
-        Some(stripped) => stripped.to_string(),
-        None => name,
+    if name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(".enc") {
+        name[..name.len() - 4].to_string()
+    } else {
+        name
     }
 }
 
@@ -3886,6 +4042,302 @@ mod tests {
             payload.len() as u64
         );
         assert_eq!(outcome.files, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_encryption_split_volumes_extract_via_batch_and_continuation_and_preserve_originals() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping mixed SSEFE split test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-mixed-ssefe-split-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload: Vec<u8> = (0..(2_500_000usize))
+            .map(|i| ((i.wrapping_mul(31)) ^ (i >> 3)) as u8)
+            .collect();
+        std::fs::write(dir.join("inner.bin"), &payload).unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args([
+                "a",
+                "-t7z",
+                "-mx=0",
+                "-v1m",
+                "-pinner-secret",
+                "-mhe=on",
+                "mix.7z",
+                "inner.bin",
+            ])
+            .current_dir(&dir)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::remove_file(dir.join("inner.bin")).unwrap();
+
+        let mut volumes: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().starts_with("mix.7z."))
+                    .unwrap_or(false)
+            })
+            .collect();
+        volumes.sort();
+        assert_eq!(volumes.len(), 3, "expected 3 split volumes: {:?}", volumes);
+
+        let enc_first = dir.join("mix.7z.001.enc");
+        anyzip_core::testkit::write_enc_file(&volumes[0], &enc_first, "outer-secret", 0x00)
+            .expect("build encrypted first volume");
+        std::fs::remove_file(&volumes[0]).unwrap();
+        let v2 = volumes[1].clone();
+        let v3 = volumes[2].clone();
+        let v2_bytes = std::fs::read(&v2).unwrap();
+        let v3_bytes = std::fs::read(&v3).unwrap();
+
+        // (a) Batch containing all 3 volumes must collapse to 1 logical task and succeed.
+        let seven_zip_exe = seven_zip.exe.clone();
+        let out_root = dir.join("out-batch");
+        std::fs::create_dir_all(&out_root).unwrap();
+        let mut cfg = RunConfig::default();
+        cfg.output_root = Some(out_root.clone());
+        cfg.jobs = 1;
+        cfg.nested = false;
+        cfg.skip_processed = false;
+        cfg.passwords = vec!["outer-secret".to_string(), "inner-secret".to_string()];
+        cfg.processed_path = Some(dir.join("processed.json"));
+        let engine = Arc::new(Engine::new(seven_zip, cfg));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::<TaskOutcome>::new()));
+        let recorded_sink = Arc::clone(&recorded);
+        let summary = crate::queue::run_batch(
+            Arc::clone(&engine),
+            vec![v2.clone(), enc_first.clone(), v3.clone()],
+            CancelToken::new(),
+            Arc::new(PauseGate::new()),
+            Arc::new(move |ev| {
+                if let TaskEvent::TaskFinished { outcome, .. } = ev {
+                    recorded_sink.lock().unwrap().push(outcome);
+                }
+            }),
+        )
+        .await;
+        assert_eq!(summary.total, 1, "summary: {:?}", summary);
+        assert_eq!(summary.success, 1, "summary: {:?}", summary);
+        let outcomes = recorded.lock().unwrap();
+        assert_eq!(outcomes.len(), 1, "outcomes: {:?}", *outcomes);
+        let outcome = &outcomes[0];
+        assert_eq!(
+            outcome.status,
+            Some(TaskStatus::Success),
+            "reason: {:?} warnings: {:?}",
+            outcome.reason,
+            outcome.warnings
+        );
+        assert_eq!(outcome.related_paths, vec![enc_first.clone(), v2.clone(), v3.clone()]);
+        assert_eq!(outcome.files, 1);
+        assert_eq!(std::fs::read(out_root.join("inner.bin")).unwrap(), payload);
+        assert_eq!(std::fs::read(&v2).unwrap(), v2_bytes, "plain .002 altered");
+        assert_eq!(std::fs::read(&v3).unwrap(), v3_bytes, "plain .003 altered");
+        assert!(
+            std::fs::read_dir(&out_root)
+                .unwrap()
+                .flatten()
+                .all(|e| !e.file_name().to_string_lossy().starts_with(crate::TMP_PREFIX)),
+            "staging dir leaked"
+        );
+
+        // (b) Dropping only the plain continuation `.002` must discover `.001.enc` and succeed.
+        let out_root_2 = dir.join("out-cont");
+        std::fs::create_dir_all(&out_root_2).unwrap();
+        let mut cfg2 = engine.cfg.clone();
+        cfg2.output_root = Some(out_root_2.clone());
+        let engine2 = Engine::new(SevenZip::locate(Some(seven_zip_exe)).unwrap(), cfg2);
+        let cont_outcome = engine2
+            .process_file(2, &v2, &CancelToken::new(), &PauseGate::new(), &mut |_| {})
+            .await;
+        assert_eq!(
+            cont_outcome.status,
+            Some(TaskStatus::Success),
+            "reason: {:?} warnings: {:?}",
+            cont_outcome.reason,
+            cont_outcome.warnings
+        );
+        assert_eq!(cont_outcome.related_paths.len(), 3);
+        assert_eq!(std::fs::read(out_root_2.join("inner.bin")).unwrap(), payload);
+
+        // (c) Missing tail volume `.003` reports `找到 2/3 卷`.
+        let v3_bak = dir.join("v3.bak");
+        std::fs::rename(&v3, &v3_bak).unwrap();
+        let missing_tail = engine2
+            .process_file(
+                3,
+                &enc_first,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(missing_tail.status, Some(TaskStatus::Failed));
+        assert!(
+            missing_tail
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("2/3")),
+            "unexpected reason: {:?}",
+            missing_tail.reason
+        );
+        std::fs::rename(&v3_bak, &v3).unwrap();
+
+        // (d) Missing middle volume `.002` fails before decryption naming `mix.7z.002`.
+        let v2_bak = dir.join("v2.bak");
+        std::fs::rename(&v2, &v2_bak).unwrap();
+        let missing_mid = engine2
+            .process_file(
+                4,
+                &enc_first,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(missing_mid.status, Some(TaskStatus::Failed));
+        assert!(
+            missing_mid
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("mix.7z.002")),
+            "unexpected reason: {:?}",
+            missing_mid.reason
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mixed_encryption_split_nested_inside_outer_zip_cascades_to_leaf() {
+        let Ok(seven_zip) = SevenZip::locate(None) else {
+            eprintln!("7-Zip not available; skipping nested mixed SSEFE split test");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-nested-mixed-ssefe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        let payload = vec![0x42u8; 2_500_000];
+        std::fs::write(work.join("leaf.bin"), &payload).unwrap();
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args([
+                "a",
+                "-t7z",
+                "-mx=0",
+                "-v1m",
+                "-pinner-secret",
+                "-mhe=on",
+                "inner_mix.7z",
+                "leaf.bin",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success());
+        std::fs::remove_file(work.join("leaf.bin")).unwrap();
+
+        let v1 = work.join("inner_mix.7z.001");
+        let v1_enc = work.join("inner_mix.7z.001.enc");
+        anyzip_core::testkit::write_enc_file(&v1, &v1_enc, "outer-secret", 0x00)
+            .expect("build encrypted inner first volume");
+        std::fs::remove_file(&v1).unwrap();
+
+        let outer_zip = dir.join("outer.zip");
+        assert!(std::process::Command::new(&seven_zip.exe)
+            .args([
+                "a",
+                "-tzip",
+                "-mx=0",
+                outer_zip.to_str().unwrap(),
+                "inner_mix.7z.001.enc",
+                "inner_mix.7z.002",
+                "inner_mix.7z.003",
+            ])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success());
+
+        let out_root = dir.join("out");
+        std::fs::create_dir_all(&out_root).unwrap();
+        let mut cfg = RunConfig::default();
+        cfg.output_root = Some(out_root.clone());
+        cfg.jobs = 1;
+        cfg.nested = true;
+        cfg.max_depth = 3;
+        cfg.skip_processed = false;
+        cfg.passwords = vec!["outer-secret".to_string(), "inner-secret".to_string()];
+        cfg.processed_path = Some(dir.join("processed.json"));
+        let engine = Engine::new(seven_zip, cfg);
+        let outcome = engine
+            .process_file(
+                1,
+                &outer_zip,
+                &CancelToken::new(),
+                &PauseGate::new(),
+                &mut |_| {},
+            )
+            .await;
+        assert_eq!(
+            outcome.status,
+            Some(TaskStatus::Success),
+            "reason: {:?} warnings: {:?}",
+            outcome.reason,
+            outcome.warnings
+        );
+        let leaf = out_root.join("leaf.bin");
+        assert!(leaf.exists(), "missing {:?}; dest={:?}", leaf, outcome.dest);
+        assert_eq!(std::fs::read(&leaf).unwrap(), payload);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plain_volume_name_and_copy_cancellable_behave_safely() {
+        assert_eq!(
+            plain_volume_file_name(Path::new("/a/3374.7z.001.enc")),
+            "3374.7z.001"
+        );
+        assert_eq!(
+            plain_volume_file_name(Path::new("/a/3374.7z.001.ENC")),
+            "3374.7z.001"
+        );
+        assert_eq!(
+            plain_volume_file_name(Path::new("/a/3374.7z.002")),
+            "3374.7z.002"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-copy-cancel-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.bin");
+        let dst = dir.join("dst.bin");
+        std::fs::write(&src, b"hello-mixed-split").unwrap();
+
+        copy_file_cancellable(&src, &dst, &CancelToken::new()).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"hello-mixed-split");
+
+        let dst_cancelled = dir.join("dst-cancel.bin");
+        let token = CancelToken::new();
+        token.cancel();
+        let err = copy_file_cancellable(&src, &dst_cancelled, &token).unwrap_err();
+        assert!(matches!(err, SsefeError::Cancelled));
+        assert!(!dst_cancelled.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

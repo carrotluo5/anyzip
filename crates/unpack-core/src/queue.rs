@@ -356,10 +356,16 @@ pub async fn run_batch_with_index(
     let grouped = split::group_inputs(&files);
 
     let mut tasks: Vec<QueuedTask> = Vec::with_capacity(grouped.len());
+    let mut seen_families: HashSet<String> = HashSet::new();
     let mut total_size: u64 = 0;
-    for (idx, file) in grouped.into_iter().enumerate() {
-        let id = (idx + 1) as u64;
+    for file in grouped {
         let family = split_index.lookup_or_discover(&file);
+        if let Some(fam) = &family {
+            if !seen_families.insert(fam.family_id()) {
+                continue;
+            }
+        }
+        let id = (tasks.len() + 1) as u64;
         let size = match &family {
             Some(fam) => fam.total_bytes,
             None => split_index

@@ -381,7 +381,7 @@ jobs:
             echo
             echo '- 仅支持解压与解密，不提供加密功能，不支持 Paranoia v3 与 `PFTEREC1` 恢复容器。'
             echo '- 密码库为本地明文配置；向 7-Zip 子进程传递密码在 macOS/Linux 默认走标准输入，在 Windows 默认走命令行参数。'
-            echo '- 所有构建产物均由 GitHub Actions 在 macOS / Windows 环境自动编译并验证；详细用法与配置说明见仓库 [README](https://github.com/carrotluo5/upzip-desktop#readme)。'
+            echo '- 所有构建产物均由 GitHub Actions 在 macOS / Windows 环境自动编译并验证；详细用法与配置说明见仓库 [README](https://github.com/carrotluo5/anyzip#readme)。'
           } > release-notes.md
 
       - name: Create or update release

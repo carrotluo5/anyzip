@@ -364,3 +364,61 @@ test("R08 C: VariableHeightIndex uses estimated heights only until real measurem
   idx.pruneHeights(new Set(["a"]));
   assert.equal(idx.heightOfKey("b"), 56);
 });
+
+test("TaskIndex upgrades plain missingFirst continuation row when encrypted first volume arrives", () => {
+  const store = new TaskIndex();
+  const plainMissing: SplitGroupInfo = {
+    familyId: "G:\\Download\\mod|3374.7z|SevenZip|Numbered|false",
+    displayName: "3374.7z",
+    format: "7z",
+    encrypted: false,
+    volumes: [
+      { index: 2, name: "3374.7z.002", path: "G:\\Download\\mod\\3374.7z.002", size: 1000 },
+      { index: 3, name: "3374.7z.003", path: "G:\\Download\\mod\\3374.7z.003", size: 900 },
+    ],
+    expectedVolumes: null,
+    missingFirst: true,
+    missingHint: "缺少首卷/主卷：3374.7z.001",
+    totalBytes: 1900,
+  };
+  const r1 = store.addBatch([
+    { path: "G:\\Download\\mod\\3374.7z.002", size: 1900, split: plainMissing },
+  ]);
+  assert.equal(r1.added, 1);
+  assert.equal(store.size, 1);
+
+  store.patchByKey("G:\\Download\\mod\\3374.7z.002", {
+    phase: "done",
+    status: "skipped",
+    reason: "缺少首卷/主卷：3374.7z.001",
+  });
+
+  const mergedMixed: SplitGroupInfo = {
+    familyId: "G:\\Download\\mod|3374.7z|SevenZip|Numbered|true",
+    displayName: "3374.7z.enc",
+    format: "7z",
+    encrypted: true,
+    volumes: [
+      { index: 1, name: "3374.7z.001.enc", path: "G:\\Download\\mod\\3374.7z.001.enc", size: 1000 },
+      { index: 2, name: "3374.7z.002", path: "G:\\Download\\mod\\3374.7z.002", size: 1000 },
+      { index: 3, name: "3374.7z.003", path: "G:\\Download\\mod\\3374.7z.003", size: 900 },
+    ],
+    expectedVolumes: null,
+    missingFirst: false,
+    missingHint: null,
+    totalBytes: 2900,
+  };
+  const r2 = store.addBatch([
+    { path: "G:\\Download\\mod\\3374.7z.001.enc", size: 2900, split: mergedMixed },
+  ]);
+  assert.equal(r2.added, 0);
+  assert.equal(r2.requeued, 1);
+  assert.equal(store.size, 1);
+  assert.equal(store.get("G:\\Download\\mod\\3374.7z.002"), undefined);
+  const upgraded = store.get("G:\\Download\\mod\\3374.7z.001.enc");
+  assert.ok(upgraded);
+  assert.equal(upgraded.phase, "queued");
+  assert.equal(upgraded.size, 2900);
+  assert.equal(upgraded.splitGroup?.volumes.length, 3);
+  assert.equal(upgraded.splitGroup?.familyId, mergedMixed.familyId);
+});

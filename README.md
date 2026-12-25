@@ -54,7 +54,7 @@
 
 ## 下载与安装
 
-前往 [GitHub Releases](https://github.com/carrotluo5/upzip-desktop/releases) 下载对应平台产物（`v0.6.5` 起发布包命名为 `Anyzip-*`，更早历史版本为原名 `Upzip-*`）：
+前往 [GitHub Releases](https://github.com/carrotluo5/anyzip/releases) 下载对应平台产物（`v0.6.5` 起发布包命名为 `Anyzip-*`，更早历史版本为原名 `Upzip-*`）：
 
 | 平台 | 文件 | 说明 |
 |---|---|---|

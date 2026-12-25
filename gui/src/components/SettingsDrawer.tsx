@@ -655,7 +655,7 @@ export function SettingsDrawer({
                     当前版本 <span className="mono">v{currentVer}</span>
                   </div>
                   <div className="toggle-hint">
-                    来源：{updateConfig?.repo ?? "carrotluo5/upzip-desktop"} · GitHub Releases
+                    来源：{updateConfig?.repo ?? "carrotluo5/anyzip"} · GitHub Releases
                   </div>
                 </div>
                 <div className="btn-group">

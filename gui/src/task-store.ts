@@ -144,7 +144,21 @@ export class TaskIndex {
       const split = entry.split ?? null;
 
       if (split) {
-        const existingKey = this.familyIdToKey.get(split.familyId);
+        let existingKey = this.familyIdToKey.get(split.familyId);
+        // When a plain continuation-only row (`missingFirst: true`, `...|false`)
+        // is already present and the encrypted first volume arrives later, the
+        // merged mixed-encryption family switches `familyId` to `...|true`.
+        // Upgrade that stale row in place instead of showing a duplicate task.
+        if (!existingKey && !split.missingFirst) {
+          for (const vol of split.volumes) {
+            const candidate = this.byKey.get(vol.path);
+            if (candidate?.splitGroup?.missingFirst) {
+              this.familyIdToKey.delete(candidate.splitGroup.familyId);
+              existingKey = candidate.key;
+              break;
+            }
+          }
+        }
         if (existingKey) {
           const cur = this.byKey.get(existingKey);
           if (cur) {
@@ -172,8 +186,8 @@ export class TaskIndex {
               for (const [id, mapped] of this.idToKey) {
                 if (mapped === existingKey) this.idToKey.set(id, targetKey);
               }
-              this.familyIdToKey.set(split.familyId, targetKey);
             }
+            this.familyIdToKey.set(split.familyId, targetKey);
             this.byKey.set(targetKey, nextTask);
             if (shouldRequeue) {
               requeued += 1;
