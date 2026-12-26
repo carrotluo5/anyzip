@@ -310,6 +310,7 @@ export interface UpdateConfig {
   releasesUrl: string;
   mirrors?: UpdateMirrorOption[];
   envMirrorOverride?: string | null;
+  canAutoApply?: boolean;
 }
 
 export interface UpdateCheckResult {

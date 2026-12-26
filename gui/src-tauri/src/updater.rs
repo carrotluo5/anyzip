@@ -8,14 +8,16 @@
 //!    preferred, falling back to `*-setup.exe` / `*-portable.zip` / `.dmg` / `.app.zip`)
 //!    into `<local_data_dir>/Anyzip/updates/` while computing SHA-256 and emitting
 //!    `anyzip://update-progress`.
-//! 3. `apply_update` handles both `.zip` update packages (in-place binary swap +
-//!    auto-relaunch) and `.exe` NSIS installers (launches installer and exits)
-//!    on Windows; on macOS it reveals the downloaded archive in Finder.
+//! 3. `apply_update` performs in-place binary/bundle swap + auto-relaunch on both
+//!    Windows (`.zip` update package or NSIS `.exe` installer) and macOS (`.app`
+//!    bundle extracted via `ditto`, validated via `plutil` + Mach-O check,
+//!    atomically swapped with rollback, and relaunched via `open`), falling
+//!    back to Finder/Explorer reveal when running outside a writable bundle.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -25,10 +27,10 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter};
 
 #[cfg(target_os = "windows")]
-use std::io::{self, Read};
-#[cfg(target_os = "windows")]
-use std::path::Path;
-#[cfg(target_os = "windows")]
+use std::io;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
+use std::io::Read;
+#[cfg(any(target_os = "windows", target_os = "macos", test))]
 use zip::ZipArchive;
 
 pub const DEFAULT_REPO: &str = "carrotluo5/anyzip";
@@ -110,6 +112,7 @@ pub struct UpdateConfig {
     pub releases_url: String,
     pub mirrors: Vec<MirrorOption>,
     pub env_mirror_override: Option<String>,
+    pub can_auto_apply: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -322,6 +325,25 @@ fn build_route_candidates(
     out
 }
 
+fn detect_auto_apply_support() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| resolve_macos_app_bundle(&exe))
+            .map(|bundle| !is_app_translocated(&bundle))
+            .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 fn build_config() -> UpdateConfig {
     let repo = configured_repo();
     let manifest_url = configured_manifest_override()
@@ -342,6 +364,7 @@ fn build_config() -> UpdateConfig {
         repo,
         mirrors,
         env_mirror_override: configured_mirror_override(),
+        can_auto_apply: detect_auto_apply_support(),
     }
 }
 
@@ -492,7 +515,7 @@ fn is_allowed_release_page_url(url: &str, repo: &str) -> bool {
     has_repo_prefix(path, repo)
 }
 
-fn unique_part_path(dir: &std::path::Path, safe_name: &str) -> PathBuf {
+fn unique_part_path(dir: &Path, safe_name: &str) -> PathBuf {
     static PART_SEQ: AtomicU64 = AtomicU64::new(1);
     let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
     dir.join(format!(".{safe_name}.{}.{seq}.part", std::process::id()))
@@ -1001,6 +1024,397 @@ pub async fn download_update(
     Err(format!("所有更新线路均下载失败，最后错误：{last_err}"))
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+struct StagingCleanup(Option<PathBuf>);
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl Drop for StagingCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+const MACOS_BUNDLE_ID: &str = "com.nanase.anyzip";
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_macos_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents = macos_dir.parent()?;
+    if contents.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    if bundle.extension().and_then(|n| n.to_str()) != Some("app") {
+        return None;
+    }
+    Some(bundle.to_path_buf())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_app_translocated(app_bundle: &Path) -> bool {
+    app_bundle.to_string_lossy().contains("/AppTranslocation/")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn sh_quote(path: &Path) -> String {
+    let s = path.to_string_lossy().replace('\'', "'\"'\"'");
+    format!("'{s}'")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn applescript_quote(input: &str) -> String {
+    input.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_macho_magic(magic: [u8; 4]) -> bool {
+    matches!(
+        magic,
+        [0xCF, 0xFA, 0xED, 0xFE]
+            | [0xCE, 0xFA, 0xED, 0xFE]
+            | [0xFE, 0xED, 0xFA, 0xCF]
+            | [0xFE, 0xED, 0xFA, 0xCE]
+            | [0xCA, 0xFE, 0xBA, 0xBE]
+            | [0xBE, 0xBA, 0xFE, 0xCA]
+    )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_macho_magic(path: &Path) -> Result<(), String> {
+    let mut file = File::open(path).map_err(|e| format!("无法读取新程序：{e}"))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|_| "更新后的可执行文件已损坏或为空".to_string())?;
+    if !is_valid_macho_magic(magic) {
+        return Err("更新包内的可执行文件格式无效（非 Mach-O）".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn verify_zip_entry_paths_safe(zip_path: &Path) -> Result<(), String> {
+    let file = File::open(zip_path).map_err(|e| format!("打开更新包失败：{e}"))?;
+    let mut archive = ZipArchive::new(file).map_err(|e| format!("解析更新 zip 失败：{e}"))?;
+    if archive.is_empty() {
+        return Err("更新包为空".into());
+    }
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index_raw(idx)
+            .map_err(|e| format!("读取更新包条目失败：{e}"))?;
+        if entry.enclosed_name().is_none() {
+            return Err("更新包包含不安全路径".into());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn find_staged_macos_app(staging_dir: &Path) -> Option<PathBuf> {
+    let preferred = staging_dir.join("Anyzip.app");
+    if is_real_dir(&preferred) {
+        return Some(preferred);
+    }
+
+    let entries: Vec<PathBuf> = fs::read_dir(staging_dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .collect();
+
+    for path in &entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "__MACOSX" {
+            continue;
+        }
+        if is_real_dir(path) && path.extension().and_then(|e| e.to_str()) == Some("app") {
+            return Some(path.clone());
+        }
+    }
+
+    for path in &entries {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name == "__MACOSX" || !is_real_dir(path) {
+            continue;
+        }
+        let nested_preferred = path.join("Anyzip.app");
+        if is_real_dir(&nested_preferred) {
+            return Some(nested_preferred);
+        }
+        if let Ok(sub_entries) = fs::read_dir(path) {
+            for sub in sub_entries.flatten() {
+                let sub_path = sub.path();
+                if is_real_dir(&sub_path)
+                    && sub_path.extension().and_then(|e| e.to_str()) == Some("app")
+                {
+                    return Some(sub_path);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn build_macos_apply_script(
+    wait_pid: u32,
+    target_app: &Path,
+    staged_app: &Path,
+    staging_dir: &Path,
+    package_path: &Path,
+    log_path: &Path,
+    launch_uid: Option<u32>,
+) -> String {
+    let app_name = target_app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Anyzip.app");
+    let target_parent = target_app.parent().unwrap_or_else(|| Path::new("/Applications"));
+    let backup_app = target_parent.join(format!(".{app_name}.backup.{wait_pid}"));
+    let new_temp = target_parent.join(format!(".{app_name}.new.{wait_pid}"));
+    let launch_uid_val = launch_uid.map(|u| u.to_string()).unwrap_or_default();
+
+    format!(
+        "#!/bin/sh\n\
+         set -u\n\
+         SELF=\"$0\"\n\
+         WAIT_PID={wait_pid}\n\
+         TARGET_APP={target_q}\n\
+         STAGED_APP={staged_q}\n\
+         STAGING_DIR={staging_q}\n\
+         PACKAGE_PATH={package_q}\n\
+         BACKUP_APP={backup_q}\n\
+         NEW_TEMP={new_temp_q}\n\
+         LOG_PATH={log_q}\n\
+         LAUNCH_UID={launch_uid_val}\n\
+         cleanup_self() {{\n\
+           rm -f \"$SELF\" >/dev/null 2>&1 || true\n\
+         }}\n\
+         trap cleanup_self EXIT\n\
+         log() {{\n\
+           mkdir -p \"$(dirname \"$LOG_PATH\")\" >/dev/null 2>&1 || true\n\
+           printf '[%s] %s\\n' \"$(date '+%Y-%m-%d %H:%M:%S')\" \"$1\" >> \"$LOG_PATH\" 2>/dev/null || true\n\
+         }}\n\
+         log \"Starting macOS update for $TARGET_APP (wait pid=$WAIT_PID)\"\n\
+         WAIT_COUNT=0\n\
+         while kill -0 \"$WAIT_PID\" 2>/dev/null; do\n\
+           WAIT_COUNT=$((WAIT_COUNT + 1))\n\
+           if [ \"$WAIT_COUNT\" -ge 300 ]; then\n\
+             log \"Timed out waiting for pid $WAIT_PID to exit\"\n\
+             rm -rf \"$STAGING_DIR\" >/dev/null 2>&1 || true\n\
+             exit 1\n\
+           fi\n\
+           sleep 0.1\n\
+         done\n\
+         sleep 0.4\n\
+         rm -rf \"$NEW_TEMP\" \"$BACKUP_APP\" >/dev/null 2>&1 || true\n\
+         if ! mv \"$STAGED_APP\" \"$NEW_TEMP\"; then\n\
+           log \"Failed to stage new bundle into $NEW_TEMP\"\n\
+           rm -rf \"$NEW_TEMP\" \"$STAGING_DIR\" >/dev/null 2>&1 || true\n\
+           exit 1\n\
+         fi\n\
+         if [ -e \"$TARGET_APP\" ]; then\n\
+           if ! mv \"$TARGET_APP\" \"$BACKUP_APP\"; then\n\
+             log \"Failed to back up existing bundle to $BACKUP_APP\"\n\
+             rm -rf \"$NEW_TEMP\" \"$STAGING_DIR\" >/dev/null 2>&1 || true\n\
+             exit 1\n\
+           fi\n\
+         fi\n\
+         if ! mv \"$NEW_TEMP\" \"$TARGET_APP\"; then\n\
+           log \"Failed to move $NEW_TEMP to $TARGET_APP, attempting rollback\"\n\
+           if [ -e \"$BACKUP_APP\" ] && [ ! -e \"$TARGET_APP\" ]; then\n\
+             mv \"$BACKUP_APP\" \"$TARGET_APP\" >/dev/null 2>&1 || true\n\
+           fi\n\
+           rm -rf \"$NEW_TEMP\" \"$STAGING_DIR\" >/dev/null 2>&1 || true\n\
+           exit 1\n\
+         fi\n\
+         touch \"$TARGET_APP\" >/dev/null 2>&1 || true\n\
+         if [ \"$(id -u)\" -eq 0 ] && [ -n \"$LAUNCH_UID\" ] && [ \"$LAUNCH_UID\" -ne 0 ]; then\n\
+           chown -R \"${{LAUNCH_UID}}:staff\" \"$TARGET_APP\" >/dev/null 2>&1 || true\n\
+         fi\n\
+         rm -rf \"$BACKUP_APP\" \"$STAGING_DIR\" \"$PACKAGE_PATH\" >/dev/null 2>&1 || true\n\
+         log \"Update swapped successfully\"\n\
+         if [ \"${{ANYZIP_UPDATE_SKIP_RELAUNCH:-0}}\" != \"1\" ]; then\n\
+           if [ \"$(id -u)\" -eq 0 ] && [ -n \"$LAUNCH_UID\" ] && [ \"$LAUNCH_UID\" -ne 0 ]; then\n\
+             /bin/launchctl asuser \"$LAUNCH_UID\" /usr/bin/open -n \"$TARGET_APP\" >/dev/null 2>&1 || /bin/launchctl asuser \"$LAUNCH_UID\" /usr/bin/open \"$TARGET_APP\" >/dev/null 2>&1 || true\n\
+           else\n\
+             /usr/bin/open -n \"$TARGET_APP\" >/dev/null 2>&1 || /usr/bin/open \"$TARGET_APP\" >/dev/null 2>&1 || true\n\
+           fi\n\
+         fi\n",
+        target_q = sh_quote(target_app),
+        staged_q = sh_quote(staged_app),
+        staging_q = sh_quote(staging_dir),
+        package_q = sh_quote(package_path),
+        backup_q = sh_quote(&backup_app),
+        new_temp_q = sh_quote(&new_temp),
+        log_q = sh_quote(log_path),
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn validate_macos_app_bundle(staged_app: &Path) -> Result<Option<String>, String> {
+    if !is_real_dir(staged_app) {
+        return Err("更新包内的 .app 不是有效目录".into());
+    }
+    let contents = staged_app.join("Contents");
+    if !is_real_dir(&contents) {
+        return Err("更新包缺少 Contents 目录".into());
+    }
+    let info_plist = contents.join("Info.plist");
+    let plist_meta =
+        fs::symlink_metadata(&info_plist).map_err(|_| "更新包缺少 Contents/Info.plist".to_string())?;
+    if !plist_meta.file_type().is_file() {
+        return Err("更新包内的 Info.plist 不是常规文件".into());
+    }
+
+    let output = std::process::Command::new("/usr/bin/plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(&info_plist)
+        .output()
+        .map_err(|e| format!("无法调用 plutil 校验更新包：{e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("解析更新包 Info.plist 失败：{}", stderr.trim()));
+    }
+
+    let plist: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("读取更新包 Info.plist 数据失败：{e}"))?;
+    let bundle_id = plist
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if bundle_id != MACOS_BUNDLE_ID {
+        return Err(format!(
+            "更新包 Bundle ID 不匹配（预期 {MACOS_BUNDLE_ID}，实际 {bundle_id}）"
+        ));
+    }
+
+    let executable = plist
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if executable.is_empty()
+        || executable == "."
+        || executable == ".."
+        || executable.contains('/')
+        || executable.contains('\\')
+    {
+        return Err("更新包 CFBundleExecutable 字段无效".into());
+    }
+
+    let exe_path = contents.join("MacOS").join(executable);
+    let exe_meta =
+        fs::symlink_metadata(&exe_path).map_err(|_| "更新包缺少主可执行文件".to_string())?;
+    if !exe_meta.file_type().is_file() {
+        return Err("更新包主可执行文件不是常规文件".into());
+    }
+    verify_macho_magic(&exe_path)?;
+
+    let short_version = plist
+        .get("CFBundleShortVersionString")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(short_version)
+}
+
+#[cfg(target_os = "macos")]
+fn extract_and_validate_macos_update_zip(
+    zip_path: &Path,
+    staging_dir: &Path,
+) -> Result<(PathBuf, Option<String>), String> {
+    verify_zip_entry_paths_safe(zip_path)?;
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(staging_dir);
+    }
+    fs::create_dir_all(staging_dir).map_err(|e| format!("创建更新暂存目录失败：{e}"))?;
+
+    let status = std::process::Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(zip_path)
+        .arg(staging_dir)
+        .output()
+        .map_err(|e| format!("调用 ditto 解压更新包失败：{e}"))?;
+    if !status.status.success() {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        return Err(format!("解压更新包失败：{}", stderr.trim()));
+    }
+
+    let staged_app = find_staged_macos_app(staging_dir)
+        .ok_or_else(|| "更新包中未找到 Anyzip.app".to_string())?;
+    let version = validate_macos_app_bundle(&staged_app)?;
+    Ok((staged_app, version))
+}
+
+#[cfg(target_os = "macos")]
+enum MacosTargetAccess {
+    DirectWritable,
+    NeedsAdminElevation { uid: u32 },
+    ReadOnlyVolume,
+}
+
+#[cfg(target_os = "macos")]
+fn inspect_macos_target_access(
+    target_app: &Path,
+    staging_dir: &Path,
+) -> Result<MacosTargetAccess, String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let target_parent = target_app
+        .parent()
+        .ok_or_else(|| "无法定位当前应用所在目录".to_string())?;
+    let my_uid = fs::metadata(staging_dir)
+        .map_err(|e| format!("读取暂存目录权限失败：{e}"))?
+        .uid();
+
+    let probe_path = target_parent.join(format!(".anyzip-write-probe-{}", std::process::id()));
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_path)
+    {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe_path);
+        }
+        Err(err) => {
+            if err.raw_os_error() == Some(30) {
+                return Ok(MacosTargetAccess::ReadOnlyVolume);
+            }
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                return Ok(MacosTargetAccess::NeedsAdminElevation { uid: my_uid });
+            }
+            return Err(format!("检查应用目录写入权限失败：{err}"));
+        }
+    }
+
+    for check in [target_app.to_path_buf(), target_app.join("Contents")] {
+        if let Ok(meta) = fs::symlink_metadata(&check) {
+            if meta.uid() != my_uid {
+                return Ok(MacosTargetAccess::NeedsAdminElevation { uid: my_uid });
+            }
+        }
+    }
+
+    Ok(MacosTargetAccess::DirectWritable)
+}
+
 #[cfg(target_os = "windows")]
 fn ps_quote(path: &Path) -> String {
     let cleaned = crate::quick::strip_verbatim_prefix(&path.to_string_lossy());
@@ -1130,14 +1544,6 @@ pub async fn apply_update(app: AppHandle, package_path: String) -> Result<ApplyU
             .to_path_buf();
 
         let staging_dir = updates_dir().join(format!("staging-{}", std::process::id()));
-        struct StagingCleanup(Option<PathBuf>);
-        impl Drop for StagingCleanup {
-            fn drop(&mut self) {
-                if let Some(dir) = self.0.take() {
-                    let _ = fs::remove_dir_all(dir);
-                }
-            }
-        }
         let pkg_for_extract = pkg.clone();
         let staging_for_extract = staging_dir.clone();
         let (staged_gui, staged_cli) = tokio::task::spawn_blocking(move || {
@@ -1248,7 +1654,172 @@ pub async fn apply_update(app: AppHandle, package_path: String) -> Result<ApplyU
         })
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+
+        let ext = pkg
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "dmg" {
+            std::process::Command::new("/usr/bin/open")
+                .arg(&pkg)
+                .spawn()
+                .map_err(|e| format!("打开新版 DMG 安装镜像失败：{e}"))?;
+            return Ok(ApplyUpdateResult {
+                mode: "manual_reveal".to_string(),
+                path: Some(package_path),
+                message: "已打开新版 DMG 安装镜像，请将 Anyzip 拖入「应用程序」完成替换"
+                    .to_string(),
+            });
+        }
+        if ext != "zip" {
+            crate::reveal_path_impl(&package_path)?;
+            return Ok(ApplyUpdateResult {
+                mode: "manual_reveal".to_string(),
+                path: Some(package_path),
+                message: "已打开更新包所在位置，请解压后替换应用".to_string(),
+            });
+        }
+
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("无法定位当前程序路径：{e}"))?;
+        let Some(target_app) = resolve_macos_app_bundle(&current_exe) else {
+            crate::reveal_path_impl(&package_path)?;
+            return Ok(ApplyUpdateResult {
+                mode: "manual_reveal".to_string(),
+                path: Some(package_path),
+                message: "当前未从 .app 应用包运行，已在访达中打开更新包".to_string(),
+            });
+        };
+        if is_app_translocated(&target_app) {
+            crate::reveal_path_impl(&package_path)?;
+            return Ok(ApplyUpdateResult {
+                mode: "manual_reveal".to_string(),
+                path: Some(package_path),
+                message: "当前应用运行在系统临时隔离目录中，无法原地替换；已在访达中打开更新包，请将新应用拖入「应用程序」文件夹".to_string(),
+            });
+        }
+
+        let staging_dir = updates_dir().join(format!("staging-{}", std::process::id()));
+        let pkg_for_extract = pkg.clone();
+        let staging_for_extract = staging_dir.clone();
+        let (staged_app, staged_version) = tokio::task::spawn_blocking(move || {
+            let mut cleanup = StagingCleanup(Some(staging_for_extract.clone()));
+            let result = extract_and_validate_macos_update_zip(&pkg_for_extract, &staging_for_extract)?;
+            cleanup.0 = None;
+            Ok::<(PathBuf, Option<String>), String>(result)
+        })
+        .await
+        .map_err(|e| format!("解压更新任务异常：{e}"))??;
+        let mut post_extract_cleanup = StagingCleanup(Some(staging_dir.clone()));
+
+        let access = inspect_macos_target_access(&target_app, &staging_dir)?;
+        let launch_uid = match access {
+            MacosTargetAccess::ReadOnlyVolume => {
+                crate::reveal_path_impl(&package_path)?;
+                return Ok(ApplyUpdateResult {
+                    mode: "manual_reveal".to_string(),
+                    path: Some(package_path),
+                    message: "当前应用位于只读磁盘镜像中，无法原地替换；已在访达中打开更新包，请拖入「应用程序」文件夹".to_string(),
+                });
+            }
+            MacosTargetAccess::DirectWritable => None,
+            MacosTargetAccess::NeedsAdminElevation { uid } => Some(uid),
+        };
+
+        let pid = std::process::id();
+        let script_path = std::env::temp_dir().join(format!("anyzip-apply-{pid}.sh"));
+        let log_path = updates_dir().join("last-apply.log");
+        let script = build_macos_apply_script(
+            pid,
+            &target_app,
+            &staged_app,
+            &staging_dir,
+            &pkg,
+            &log_path,
+            launch_uid,
+        );
+        fs::write(&script_path, script.as_bytes())
+            .map_err(|e| format!("写入更新脚本失败：{e}"))?;
+        if let Err(err) = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)) {
+            let _ = fs::remove_file(&script_path);
+            return Err(format!("设置更新脚本权限失败：{err}"));
+        }
+
+        if launch_uid.is_some() {
+            let shell_cmd = format!(
+                "/usr/bin/nohup /bin/sh {} >/dev/null 2>&1 </dev/null &",
+                sh_quote(&script_path)
+            );
+            let osa_expr = format!(
+                "do shell script \"{}\" with administrator privileges",
+                applescript_quote(&shell_cmd)
+            );
+            let script_for_err = script_path.clone();
+            let osa_res = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("/usr/bin/osascript")
+                    .args(["-e", &osa_expr])
+                    .output()
+            })
+            .await
+            .map_err(|e| {
+                let _ = fs::remove_file(&script_for_err);
+                format!("启动管理员授权异常：{e}")
+            })?
+            .map_err(|e| {
+                let _ = fs::remove_file(&script_for_err);
+                format!("调用管理员授权失败：{e}")
+            })?;
+            if !osa_res.status.success() {
+                let _ = fs::remove_file(&script_path);
+                let stderr = String::from_utf8_lossy(&osa_res.stderr);
+                if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("cancel") {
+                    return Err("已取消管理员授权，未替换当前应用".into());
+                }
+                return Err(format!("管理员授权失败：{}", stderr.trim()));
+            }
+        } else {
+            let spawn_res = std::process::Command::new("/usr/bin/nohup")
+                .args(["/bin/sh"])
+                .arg(&script_path)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            if let Err(err) = spawn_res {
+                let _ = fs::remove_file(&script_path);
+                return Err(format!("启动更新脚本失败：{err}"));
+            }
+        }
+
+        // Detached updater script now owns staging_dir cleanup.
+        post_extract_cleanup.0 = None;
+        crate::append_log_line(&format!(
+            "已触发 macOS 自动更新并准备重启：{} -> {}（目标版本 {:?}，提权={}）",
+            pkg.to_string_lossy(),
+            target_app.to_string_lossy(),
+            staged_version,
+            launch_uid.is_some()
+        ));
+
+        let app_exit = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(160)).await;
+            app_exit.exit(0);
+        });
+
+        Ok(ApplyUpdateResult {
+            mode: "restarting".to_string(),
+            path: None,
+            message: "正在关闭并替换为新版本，随后自动重启…".to_string(),
+        })
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = app;
         crate::reveal_path_impl(&package_path)?;
@@ -1593,5 +2164,258 @@ mod tests {
             reqwest::header::HeaderValue::from_static("application/json"),
         );
         assert!(!is_html_content_type(&headers));
+    }
+
+    #[test]
+    fn macos_app_bundle_resolution_and_translocation_detection() {
+        assert_eq!(
+            resolve_macos_app_bundle(Path::new("/Applications/Anyzip.app/Contents/MacOS/anyzip")),
+            Some(PathBuf::from("/Applications/Anyzip.app"))
+        );
+        assert_eq!(
+            resolve_macos_app_bundle(Path::new("/Users/me/My Apps/Anyzip.app/Contents/MacOS/anyzip")),
+            Some(PathBuf::from("/Users/me/My Apps/Anyzip.app"))
+        );
+        assert_eq!(
+            resolve_macos_app_bundle(Path::new("/usr/local/bin/anyzip")),
+            None
+        );
+        assert!(is_app_translocated(Path::new(
+            "/private/var/folders/xx/T/AppTranslocation/1234-ABCD/d/Anyzip.app"
+        )));
+        assert!(!is_app_translocated(Path::new("/Applications/Anyzip.app")));
+    }
+
+    #[test]
+    fn macos_shell_and_applescript_quoting_handles_special_chars() {
+        assert_eq!(
+            sh_quote(Path::new("/Applications/Bob's Apps/Anyzip.app")),
+            "'/Applications/Bob'\"'\"'s Apps/Anyzip.app'"
+        );
+        assert_eq!(
+            applescript_quote("a\\b \"c\""),
+            "a\\\\b \\\"c\\\""
+        );
+    }
+
+    #[test]
+    fn macos_macho_magic_validation() {
+        assert!(is_valid_macho_magic([0xCF, 0xFA, 0xED, 0xFE]));
+        assert!(is_valid_macho_magic([0xCE, 0xFA, 0xED, 0xFE]));
+        assert!(is_valid_macho_magic([0xFE, 0xED, 0xFA, 0xCF]));
+        assert!(is_valid_macho_magic([0xFE, 0xED, 0xFA, 0xCE]));
+        assert!(is_valid_macho_magic([0xCA, 0xFE, 0xBA, 0xBE]));
+        assert!(is_valid_macho_magic([0xBE, 0xBA, 0xFE, 0xCA]));
+        assert!(!is_valid_macho_magic([0x4D, 0x5A, 0x90, 0x00]));
+        assert!(!is_valid_macho_magic(*b"ELF\x02"));
+        assert!(!is_valid_macho_magic(*b"<!DO"));
+
+        let tmp_dir = std::env::temp_dir().join(format!("anyzip-macho-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let good = tmp_dir.join("good");
+        fs::write(&good, [0xCF, 0xFA, 0xED, 0xFE, 0x00, 0x00]).unwrap();
+        assert!(verify_macho_magic(&good).is_ok());
+
+        let bad = tmp_dir.join("bad");
+        fs::write(&bad, b"not-macho").unwrap();
+        assert!(verify_macho_magic(&bad).is_err());
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn macos_zip_entry_safety_rejects_traversal() {
+        use std::io::Write as _;
+        use zip::write::SimpleFileOptions;
+
+        let tmp_dir = std::env::temp_dir().join(format!("anyzip-zip-safe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let empty_zip = tmp_dir.join("empty.zip");
+        {
+            let f = File::create(&empty_zip).unwrap();
+            let w = zip::ZipWriter::new(f);
+            w.finish().unwrap();
+        }
+        assert!(verify_zip_entry_paths_safe(&empty_zip).is_err());
+
+        let safe_zip = tmp_dir.join("safe.zip");
+        {
+            let f = File::create(&safe_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            w.start_file("Anyzip.app/Contents/Info.plist", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"ok").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(verify_zip_entry_paths_safe(&safe_zip).is_ok());
+
+        let evil_zip = tmp_dir.join("evil.zip");
+        {
+            let f = File::create(&evil_zip).unwrap();
+            let mut w = zip::ZipWriter::new(f);
+            w.start_file("../escape.txt", SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(b"bad").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(verify_zip_entry_paths_safe(&evil_zip).is_err());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn macos_staged_app_discovery_finds_root_and_nested_and_ignores_macosx() {
+        let tmp_dir = std::env::temp_dir().join(format!("anyzip-find-app-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let root_case = tmp_dir.join("root");
+        fs::create_dir_all(root_case.join("__MACOSX/Anyzip.app")).unwrap();
+        fs::create_dir_all(root_case.join("Anyzip.app/Contents")).unwrap();
+        assert_eq!(find_staged_macos_app(&root_case), Some(root_case.join("Anyzip.app")));
+
+        let nested_case = tmp_dir.join("nested");
+        fs::create_dir_all(nested_case.join("__MACOSX/Fake.app")).unwrap();
+        fs::create_dir_all(nested_case.join("release/Anyzip.app/Contents")).unwrap();
+        assert_eq!(
+            find_staged_macos_app(&nested_case),
+            Some(nested_case.join("release/Anyzip.app"))
+        );
+
+        let empty_case = tmp_dir.join("empty");
+        fs::create_dir_all(empty_case.join("__MACOSX/Ignored.app")).unwrap();
+        assert_eq!(find_staged_macos_app(&empty_case), None);
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn macos_apply_script_includes_wait_atomic_swap_rollback_and_relaunch() {
+        let script = build_macos_apply_script(
+            4242,
+            Path::new("/Applications/Anyzip.app"),
+            Path::new("/tmp/staging/Anyzip.app"),
+            Path::new("/tmp/staging"),
+            Path::new("/tmp/Anyzip-0.7.4-macos-arm64-update.zip"),
+            Path::new("/tmp/last-apply.log"),
+            Some(501),
+        );
+        assert!(script.starts_with("#!/bin/sh\n"));
+        assert!(script.contains("kill -0 \"$WAIT_PID\""));
+        assert!(script.contains("mv \"$STAGED_APP\" \"$NEW_TEMP\""));
+        assert!(script.contains("mv \"$TARGET_APP\" \"$BACKUP_APP\""));
+        assert!(script.contains("mv \"$NEW_TEMP\" \"$TARGET_APP\""));
+        assert!(script.contains("mv \"$BACKUP_APP\" \"$TARGET_APP\""));
+        assert!(script.contains("rm -rf \"$BACKUP_APP\" \"$STAGING_DIR\" \"$PACKAGE_PATH\""));
+        assert!(script.contains("chown -R \"${LAUNCH_UID}:staff\" \"$TARGET_APP\""));
+        assert!(script.contains("ANYZIP_UPDATE_SKIP_RELAUNCH"));
+        assert!(script.contains("/bin/launchctl asuser \"$LAUNCH_UID\" /usr/bin/open"));
+        assert!(!script.contains("xattr"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_extract_validate_and_apply_script_swaps_and_rolls_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn write_mock_bundle(bundle_dir: &Path, bundle_id: &str, version: &str, exe_bytes: &[u8]) {
+            let macos = bundle_dir.join("Contents/MacOS");
+            fs::create_dir_all(&macos).unwrap();
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+                 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+                 <plist version=\"1.0\"><dict>\n\
+                 <key>CFBundleIdentifier</key><string>{bundle_id}</string>\n\
+                 <key>CFBundleExecutable</key><string>anyzip</string>\n\
+                 <key>CFBundleShortVersionString</key><string>{version}</string>\n\
+                 </dict></plist>\n"
+            );
+            fs::write(bundle_dir.join("Contents/Info.plist"), plist).unwrap();
+            fs::write(macos.join("anyzip"), exe_bytes).unwrap();
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "anyzip-macos-updater-it-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let macho_v1 = [0xCF, 0xFA, 0xED, 0xFE, 1, 0, 0, 0];
+        let macho_v2 = [0xCF, 0xFA, 0xED, 0xFE, 2, 0, 0, 0];
+        let target_app = root.join("Anyzip.app");
+        write_mock_bundle(&target_app, MACOS_BUNDLE_ID, "0.7.2", &macho_v1);
+
+        let src_v2 = root.join("src-v2/Anyzip.app");
+        write_mock_bundle(&src_v2, MACOS_BUNDLE_ID, "0.7.3", &macho_v2);
+        let zip_v2 = root.join("Anyzip-0.7.3-macos-arm64-update.zip");
+        let ditto_ok = std::process::Command::new("/usr/bin/ditto")
+            .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+            .arg(&src_v2)
+            .arg(&zip_v2)
+            .status()
+            .unwrap();
+        assert!(ditto_ok.success());
+
+        // Reject tampered bundle ID
+        let bad_id_app = root.join("bad-id/Anyzip.app");
+        write_mock_bundle(&bad_id_app, "com.evil.fake", "0.7.3", &macho_v2);
+        assert!(validate_macos_app_bundle(&bad_id_app).is_err());
+
+        // Reject non-Mach-O binary
+        let bad_bin_app = root.join("bad-bin/Anyzip.app");
+        write_mock_bundle(&bad_bin_app, MACOS_BUNDLE_ID, "0.7.3", b"#!/bin/sh\necho hi");
+        assert!(validate_macos_app_bundle(&bad_bin_app).is_err());
+
+        // Extract and validate real ditto zip
+        let staging_dir = root.join("staging");
+        let (staged_app, ver) =
+            extract_and_validate_macos_update_zip(&zip_v2, &staging_dir).unwrap();
+        assert_eq!(ver.as_deref(), Some("0.7.3"));
+
+        // Execute generated script against a real short-lived child PID (reaped on a
+        // helper thread so it doesn't stay as a zombie while `kill -0` polls it).
+        let mut sleeper = std::process::Command::new("/bin/sleep")
+            .arg("0.2")
+            .spawn()
+            .unwrap();
+        let wait_pid = sleeper.id();
+        let reaper = std::thread::spawn(move || {
+            let _ = sleeper.wait();
+        });
+        let log_path = root.join("last-apply.log");
+        let script_path = root.join("apply.sh");
+        let script = build_macos_apply_script(
+            wait_pid,
+            &target_app,
+            &staged_app,
+            &staging_dir,
+            &zip_v2,
+            &log_path,
+            None,
+        );
+        fs::write(&script_path, script.as_bytes()).unwrap();
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let status = std::process::Command::new("/bin/sh")
+            .arg(&script_path)
+            .env("ANYZIP_UPDATE_SKIP_RELAUNCH", "1")
+            .status()
+            .unwrap();
+        reaper.join().unwrap();
+        let apply_log = fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(status.success(), "apply script failed; log:\n{apply_log}");
+
+        // Verify v1 was replaced by v2 and artifacts cleaned up
+        let updated_plist = fs::read_to_string(target_app.join("Contents/Info.plist")).unwrap();
+        assert!(updated_plist.contains("<string>0.7.3</string>"));
+        assert!(!staging_dir.exists());
+        assert!(!zip_v2.exists());
+        assert!(!script_path.exists());
+        assert!(!root.join(format!(".Anyzip.app.backup.{wait_pid}")).exists());
+        assert!(!root.join(format!(".Anyzip.app.new.{wait_pid}")).exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

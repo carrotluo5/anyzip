@@ -192,6 +192,7 @@ export function SettingsDrawer({
   const [downloadedUpdate, setDownloadedUpdate] = useState<DownloadedUpdate | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [updateErrorPhase, setUpdateErrorPhase] = useState<"check" | "download" | "apply" | null>(null);
+  const [applyNotice, setApplyNotice] = useState<string | null>(null);
   const [notesExpanded, setNotesExpanded] = useState(false);
 
   const [integ, setInteg] = useState<IntegrationStatus | null>(null);
@@ -358,6 +359,7 @@ export function SettingsDrawer({
               payload.percent != null
                 ? Math.min(100, Math.max(0, Math.round(payload.percent)))
                 : null,
+            routeLabel: payload.routeLabel ?? null,
           });
         });
         if (disposed) unlisten();
@@ -665,9 +667,11 @@ export function SettingsDrawer({
 
   async function handleCheckUpdate() {
     const seq = ++updateReqSeqRef.current;
+    updateStatusRef.current = "checking";
     setUpdateStatus("checking");
     setUpdateError(null);
     setUpdateErrorPhase(null);
+    setApplyNotice(null);
     setDownloadedUpdate(null);
     setUpdateProgress(null);
     try {
@@ -676,7 +680,9 @@ export function SettingsDrawer({
       setUpdateInfo(res);
       setNotesExpanded(false);
       onUpdateAvailableChange(res.hasUpdate);
-      setUpdateStatus(res.hasUpdate ? "available" : "up-to-date");
+      const nextStatus: UpdateStatus = res.hasUpdate ? "available" : "up-to-date";
+      updateStatusRef.current = nextStatus;
+      setUpdateStatus(nextStatus);
       pushLog(
         `检查更新：当前 v${res.currentVersion}，最新 v${res.latestVersion}（${
           res.routeLabel ? `${res.source} · ${res.routeLabel}` : res.source
@@ -688,6 +694,7 @@ export function SettingsDrawer({
     } catch (error) {
       if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
       const msg = errText(error);
+      updateStatusRef.current = "error";
       setUpdateStatus("error");
       setUpdateError(msg);
       setUpdateErrorPhase("check");
@@ -695,13 +702,48 @@ export function SettingsDrawer({
     }
   }
 
+  async function applyDownloadedPackage(pkg: DownloadedUpdate, seq: number) {
+    updateStatusRef.current = "applying";
+    setUpdateStatus("applying");
+    setUpdateError(null);
+    setUpdateErrorPhase(null);
+    setApplyNotice(null);
+    try {
+      const res = await invoke<ApplyUpdateResult>("apply_update", {
+        packagePath: pkg.path,
+      });
+      if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
+      notify(res.message);
+      if (res.mode === "manual_reveal") {
+        setApplyNotice(res.message);
+        updateStatusRef.current = "downloaded";
+        setUpdateStatus("downloaded");
+      }
+    } catch (error) {
+      if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
+      const msg = errText(error);
+      updateStatusRef.current = "error";
+      setUpdateStatus("error");
+      setUpdateError(msg);
+      setUpdateErrorPhase("apply");
+      notify("应用更新失败: " + msg);
+    }
+  }
+
   async function handleDownloadUpdate() {
     if (!updateInfo?.assetUrl || !updateInfo.assetName) return;
     const seq = ++updateReqSeqRef.current;
+    updateStatusRef.current = "downloading";
     setUpdateStatus("downloading");
     setUpdateError(null);
     setUpdateErrorPhase(null);
-    setUpdateProgress({ downloaded: 0, total: updateInfo.assetSize, percent: 0 });
+    setApplyNotice(null);
+    setUpdateProgress({
+      downloaded: 0,
+      total: updateInfo.assetSize,
+      percent: 0,
+      routeLabel: null,
+    });
     try {
       const res = await invoke<DownloadedUpdate>("download_update", {
         url: updateInfo.assetUrl,
@@ -710,6 +752,7 @@ export function SettingsDrawer({
       });
       if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
       setDownloadedUpdate(res);
+      updateStatusRef.current = "downloaded";
       setUpdateStatus("downloaded");
       pushLog(
         `下载更新完成：${res.assetName}（${humanBytes(res.size)}${
@@ -720,6 +763,7 @@ export function SettingsDrawer({
     } catch (error) {
       if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
       const msg = errText(error);
+      updateStatusRef.current = "error";
       setUpdateStatus("error");
       setUpdateError(msg);
       setUpdateErrorPhase("download");
@@ -728,29 +772,58 @@ export function SettingsDrawer({
     }
   }
 
-  async function handleApplyUpdate() {
-    if (!downloadedUpdate) return;
+  async function handleInstallUpdate() {
+    if (!updateInfo?.assetUrl || !updateInfo.assetName) return;
     const seq = ++updateReqSeqRef.current;
-    setUpdateStatus("applying");
+    updateStatusRef.current = "downloading";
+    setUpdateStatus("downloading");
     setUpdateError(null);
     setUpdateErrorPhase(null);
+    setApplyNotice(null);
+    setUpdateProgress({
+      downloaded: 0,
+      total: updateInfo.assetSize,
+      percent: 0,
+      routeLabel: null,
+    });
+    let downloaded: DownloadedUpdate;
     try {
-      const res = await invoke<ApplyUpdateResult>("apply_update", {
-        packagePath: downloadedUpdate.path,
+      downloaded = await invoke<DownloadedUpdate>("download_update", {
+        url: updateInfo.assetUrl,
+        assetName: updateInfo.assetName,
+        expectedSha256: updateInfo.assetSha256,
       });
-      if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
-      notify(res.message);
-      if (res.mode === "manual_reveal") {
-        setUpdateStatus("downloaded");
-      }
     } catch (error) {
       if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
       const msg = errText(error);
+      updateStatusRef.current = "error";
       setUpdateStatus("error");
       setUpdateError(msg);
-      setUpdateErrorPhase("apply");
-      notify("应用更新失败: " + msg);
+      setUpdateErrorPhase("download");
+      pushLog("下载更新失败: " + msg);
+      notify("下载更新失败: " + msg);
+      return;
     }
+    if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
+    setDownloadedUpdate(downloaded);
+    pushLog(
+      `下载更新完成：${downloaded.assetName}（${humanBytes(downloaded.size)}${
+        downloaded.routeLabel ? `，线路：${downloaded.routeLabel}` : ""
+      }）`,
+    );
+    if (canAutoApply) {
+      await applyDownloadedPackage(downloaded, seq);
+    } else {
+      updateStatusRef.current = "downloaded";
+      setUpdateStatus("downloaded");
+      notify(`更新包下载完成 (${humanBytes(downloaded.size)})`);
+    }
+  }
+
+  async function handleApplyUpdate() {
+    if (!downloadedUpdate) return;
+    const seq = ++updateReqSeqRef.current;
+    await applyDownloadedPackage(downloadedUpdate, seq);
   }
 
   async function handleOpenReleasePage() {
@@ -878,6 +951,7 @@ export function SettingsDrawer({
   const isMacUpdate = Boolean(
     updateConfig?.platform.startsWith("darwin-") || diag?.os === "macos" || integ?.platform === "macos",
   );
+  const canAutoApply = updateConfig?.canAutoApply ?? !isMacUpdate;
   const publishedDate = formatPublishedDate(updateInfo?.publishedAt);
 
   const integMeta = integ
@@ -1551,23 +1625,72 @@ export function SettingsDrawer({
                   ) : null}
 
                   {updateStatus === "downloaded" && downloadedUpdate ? (
+                    <>
+                      {applyNotice ? (
+                        <div className="sd-banner warn" role="status" aria-live="polite">
+                          <span className="sd-banner-text">
+                            <AlertTriangleIcon size={13} />
+                            <span>{applyNotice}</span>
+                          </span>
+                        </div>
+                      ) : null}
+                      <div className="sd-update-actions">
+                        <button
+                          type="button"
+                          className="btn-primary sm"
+                          onClick={() => void handleApplyUpdate()}
+                        >
+                          {canAutoApply && !applyNotice
+                            ? "立即重启并更新"
+                            : isMacUpdate
+                              ? "在访达中打开更新包"
+                              : "打开更新包"}
+                        </button>
+                        {canAutoApply && !applyNotice ? (
+                          <button
+                            type="button"
+                            className="btn-soft sm"
+                            onClick={() => void onRevealPath(downloadedUpdate.path)}
+                          >
+                            打开文件位置
+                          </button>
+                        ) : null}
+                        <span
+                          className={`sd-badge ${downloadedUpdate.verified ? "ok" : "neutral"}`}
+                          title={downloadedUpdate.sha256 ? `SHA-256: ${downloadedUpdate.sha256}` : undefined}
+                        >
+                          {downloadedUpdate.verified ? "SHA-256 已校验" : "已就绪"}
+                        </span>
+                        {downloadedUpdate.routeLabel ? (
+                          <span className="sd-badge neutral" title="本次下载所用线路">
+                            {downloadedUpdate.routeLabel}
+                          </span>
+                        ) : null}
+                      </div>
+                    </>
+                  ) : updateStatus === "applying" ? (
+                    <div className="sd-banner ok" role="status" aria-live="polite">
+                      <span className="sd-banner-text">
+                        <RefreshIcon size={13} className="spin" />
+                        <span>正在解压校验并准备重启更新…</span>
+                      </span>
+                    </div>
+                  ) : updateStatus === "error" && updateErrorPhase === "apply" && downloadedUpdate ? (
                     <div className="sd-update-actions">
                       <button
                         type="button"
                         className="btn-primary sm"
                         onClick={() => void handleApplyUpdate()}
                       >
-                        {isMacUpdate ? "在访达中打开更新包" : "立即重启并更新"}
+                        重试安装
                       </button>
-                      {!isMacUpdate ? (
-                        <button
-                          type="button"
-                          className="btn-soft sm"
-                          onClick={() => void onRevealPath(downloadedUpdate.path)}
-                        >
-                          打开文件位置
-                        </button>
-                      ) : null}
+                      <button
+                        type="button"
+                        className="btn-soft sm"
+                        onClick={() => void onRevealPath(downloadedUpdate.path)}
+                      >
+                        打开文件位置
+                      </button>
                       <span
                         className={`sd-badge ${downloadedUpdate.verified ? "ok" : "neutral"}`}
                         title={downloadedUpdate.sha256 ? `SHA-256: ${downloadedUpdate.sha256}` : undefined}
@@ -1580,24 +1703,37 @@ export function SettingsDrawer({
                         </span>
                       ) : null}
                     </div>
-                  ) : updateStatus === "applying" ? (
-                    <div className="sd-banner ok" role="status" aria-live="polite">
-                      <span className="sd-banner-text">
-                        <RefreshIcon size={13} className="spin" />
-                        <span>{isMacUpdate ? "正在打开更新包所在位置…" : "正在替换新版并重启应用…"}</span>
-                      </span>
-                    </div>
                   ) : updateStatus !== "downloading" ? (
                     <div className="sd-update-actions">
                       {updateInfo.assetUrl && updateInfo.assetName ? (
-                        <button
-                          type="button"
-                          className="btn-primary sm"
-                          onClick={() => void handleDownloadUpdate()}
-                        >
-                          <DownloadIcon size={13} />
-                          <span>{updateErrorPhase === "download" ? "重试下载" : "下载更新"}</span>
-                        </button>
+                        canAutoApply ? (
+                          <>
+                            <button
+                              type="button"
+                              className="btn-primary sm"
+                              onClick={() => void handleInstallUpdate()}
+                            >
+                              <DownloadIcon size={13} />
+                              <span>{updateErrorPhase === "download" ? "重试更新" : "立即更新"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-soft sm"
+                              onClick={() => void handleDownloadUpdate()}
+                            >
+                              仅下载
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-primary sm"
+                            onClick={() => void handleDownloadUpdate()}
+                          >
+                            <DownloadIcon size={13} />
+                            <span>{updateErrorPhase === "download" ? "重试下载" : "下载更新"}</span>
+                          </button>
+                        )
                       ) : (
                         <button
                           type="button"
