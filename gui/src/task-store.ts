@@ -317,8 +317,14 @@ export class TaskIndex {
     const existing = this.byKey.get(key);
     if (!existing) return false;
     this.byKey.delete(key);
-    if (existing.splitGroup) {
+    if (
+      existing.splitGroup &&
+      this.familyIdToKey.get(existing.splitGroup.familyId) === key
+    ) {
       this.familyIdToKey.delete(existing.splitGroup.familyId);
+    }
+    for (const [id, mapped] of this.idToKey) {
+      if (mapped === key) this.idToKey.delete(id);
     }
     const idx = this.order.indexOf(key);
     if (idx >= 0) this.order.splice(idx, 1);

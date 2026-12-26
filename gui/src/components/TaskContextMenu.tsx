@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Task } from "../types";
 import { primaryRevealTarget } from "../task-logic";
+import { clampMenuPosition, isComposingKeyEvent } from "../utils";
 import {
   FolderIcon,
   LayersIcon,
@@ -44,14 +45,10 @@ export function TaskContextMenu({
 
   useLayoutEffect(() => {
     if (!menu) return;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
     const rect = ref.current?.getBoundingClientRect();
-    const w = rect?.width ?? 188;
-    const h = rect?.height ?? 210;
-    const left = Math.min(Math.max(8, menu.x), Math.max(8, vw - w - 8));
-    const top = Math.min(Math.max(8, menu.y), Math.max(8, vh - h - 8));
-    setPos({ left, top });
+    const w = rect?.width || 192;
+    const h = rect?.height || 220;
+    setPos(clampMenuPosition(menu.x, menu.y, w, h, window.innerWidth, window.innerHeight, 8));
   }, [menu]);
 
   useEffect(() => {
@@ -60,19 +57,51 @@ export function TaskContextMenu({
       if (ref.current && !ref.current.contains(event.target as Node)) onClose();
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isComposingKeyEvent(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         onClose();
+        return;
       }
+      if (!ref.current) return;
+      if (
+        event.key !== "ArrowDown" &&
+        event.key !== "ArrowUp" &&
+        event.key !== "Home" &&
+        event.key !== "End"
+      ) {
+        return;
+      }
+      const items = Array.from(
+        ref.current.querySelectorAll<HTMLButtonElement>("button.context-item:not(:disabled)"),
+      );
+      if (items.length === 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const curIdx = items.indexOf(document.activeElement as HTMLButtonElement);
+      let nextIdx = 0;
+      if (event.key === "ArrowDown") {
+        nextIdx = curIdx >= 0 ? (curIdx + 1) % items.length : 0;
+      } else if (event.key === "ArrowUp") {
+        nextIdx = curIdx >= 0 ? (curIdx - 1 + items.length) % items.length : items.length - 1;
+      } else if (event.key === "End") {
+        nextIdx = items.length - 1;
+      }
+      items[nextIdx]?.focus();
     };
-    const onScroll = () => onClose();
+    const onDismiss = () => onClose();
     window.addEventListener("mousedown", onDown);
-    window.addEventListener("keydown", onKey);
-    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("scroll", onDismiss, true);
+    window.addEventListener("resize", onDismiss);
+    window.addEventListener("blur", onDismiss);
     return () => {
       window.removeEventListener("mousedown", onDown);
-      window.removeEventListener("keydown", onKey);
-      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("scroll", onDismiss, true);
+      window.removeEventListener("resize", onDismiss);
+      window.removeEventListener("blur", onDismiss);
     };
   }, [menu, onClose]);
 

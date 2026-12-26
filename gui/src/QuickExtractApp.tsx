@@ -36,6 +36,7 @@ import {
   formatEta,
   formatSpeed,
   humanBytes,
+  isComposingKeyEvent,
   normalizeSettings,
   stageLabel,
   statusLabel,
@@ -161,7 +162,13 @@ export default function QuickExtractApp() {
 
   const runningRef = useRef(false);
   const filteringFollowupRef = useRef(false);
+  const resumeInFlightRef = useRef(false);
   const disposedRef = useRef(false);
+  const optionsRef = useRef({
+    openFolder: DEFAULT_SETTINGS.quickOpenFolder,
+    deleteArchive: DEFAULT_SETTINGS.quickDeleteArchive,
+    closeOnDone: DEFAULT_SETTINGS.quickCloseOnDone,
+  });
   const queueEpochRef = useRef(0);
   const donePayloadRef = useRef<QuickDonePayload | null>(null);
   const activeResumeCtxRef = useRef<{
@@ -199,6 +206,10 @@ export default function QuickExtractApp() {
   useEffect(() => {
     donePayloadRef.current = donePayload;
   }, [donePayload]);
+
+  useEffect(() => {
+    optionsRef.current = { openFolder, deleteArchive, closeOnDone };
+  }, [openFolder, deleteArchive, closeOnDone]);
 
   const resolveCurrentItem = useCallback((): QuickItem | null => {
     const order = itemOrderRef.current;
@@ -981,18 +992,38 @@ export default function QuickExtractApp() {
 
   /* ---------- 选项同步 & 操作 ---------- */
 
-  async function updateOptions(next: {
-    openFolder: boolean;
-    deleteArchive: boolean;
-    closeOnDone: boolean;
+  async function updateOptions(patch: {
+    openFolder?: boolean;
+    deleteArchive?: boolean;
+    closeOnDone?: boolean;
   }) {
+    const prev = optionsRef.current;
+    const next = { ...prev, ...patch };
+    optionsRef.current = next;
     setOpenFolder(next.openFolder);
     setDeleteArchive(next.deleteArchive);
     setCloseOnDone(next.closeOnDone);
     try {
       const saved = await invoke<Settings>("quick_update_options", next);
-      setSettings(normalizeSettings(saved));
+      const norm = normalizeSettings(saved);
+      setSettings(norm);
+      if (optionsRef.current === next) {
+        optionsRef.current = {
+          openFolder: norm.quickOpenFolder,
+          deleteArchive: norm.quickDeleteArchive,
+          closeOnDone: norm.quickCloseOnDone,
+        };
+        setOpenFolder(norm.quickOpenFolder);
+        setDeleteArchive(norm.quickDeleteArchive);
+        setCloseOnDone(norm.quickCloseOnDone);
+      }
     } catch (error) {
+      if (optionsRef.current === next) {
+        optionsRef.current = prev;
+        setOpenFolder(prev.openFolder);
+        setDeleteArchive(prev.deleteArchive);
+        setCloseOnDone(prev.closeOnDone);
+      }
       setErrorMsg(errText(error));
     }
   }
@@ -1026,6 +1057,7 @@ export default function QuickExtractApp() {
     setConflictPrompt(null);
     try {
       await invoke("quick_cancel");
+      setPaused(false);
     } catch {
       /* ignore */
     }
@@ -1047,6 +1079,7 @@ export default function QuickExtractApp() {
     pending: NestedPending,
     pw?: string | null,
   ) {
+    if (runningRef.current || resumeInFlightRef.current) return;
     const originKey = targetOutcome.key ?? targetOutcome.path;
     const prevDone = donePayloadRef.current;
     if (!pending.resumeId) {
@@ -1057,10 +1090,12 @@ export default function QuickExtractApp() {
       }
       return;
     }
+    resumeInFlightRef.current = true;
     try {
       const check = await invoke<NestedResumeCheckDto>("check_nested_resume", {
         resumeId: pending.resumeId,
       });
+      if (runningRef.current) return;
       if (!check.valid) {
         if (check.failureKind === "missing_volume") {
           const nextReason =
@@ -1116,6 +1151,8 @@ export default function QuickExtractApp() {
     } catch (err) {
       setErrorMsg(`检查中间文件失败：${errText(err)}`);
       return;
+    } finally {
+      resumeInFlightRef.current = false;
     }
 
     if (prevDone) {
@@ -1561,19 +1598,41 @@ export default function QuickExtractApp() {
           <div className="quick-nested-bar">
             <div className="quick-nested-head">
               <span className="task-tag warn">第 {pendingNestedOutcome.nestedPending.depth} 层未完成</span>
-              <span className="mono-ellipsis" title={pendingNestedOutcome.nestedPending.reason}>
+              <span className="quick-nested-reason" title={pendingNestedOutcome.nestedPending.reason}>
                 {pendingNestedOutcome.nestedPending.reason}
               </span>
             </div>
             <div className="quick-nested-actions">
               {pendingNestedOutcome.nestedPending.cause === "needs_password" ? (
-                <input
-                  type={showPw || CSS_MASK_SUPPORTED ? "text" : "password"}
-                  className={"input-clean sm quick-nested-pw" + (!showPw && CSS_MASK_SUPPORTED ? " masked" : "")}
-                  placeholder="内层密码…"
-                  value={inlinePw}
-                  onChange={(e) => setInlinePw(e.target.value)}
-                />
+                <div className="pw-field compact quick-nested-pw">
+                  <input
+                    type={showPw || CSS_MASK_SUPPORTED ? "text" : "password"}
+                    className={"input-clean sm" + (!showPw && CSS_MASK_SUPPORTED ? " masked" : "")}
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="内层密码…"
+                    value={inlinePw}
+                    onChange={(e) => setInlinePw(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (isComposingKeyEvent(e)) return;
+                      if (e.key === "Enter" && inlinePw.length > 0) {
+                        e.preventDefault();
+                        const pending = pendingNestedOutcome.nestedPending!;
+                        const pw = inlinePw;
+                        setInlinePw("");
+                        void handleResumeNested(pendingNestedOutcome, clampedOutcomeIdx, pending, pw);
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn tiny"
+                    onClick={() => setShowPw((v) => !v)}
+                    aria-label={showPw ? "隐藏密码" : "显示密码"}
+                  >
+                    <EyeIcon off={showPw} size={13} />
+                  </button>
+                </div>
               ) : null}
               {pendingNestedOutcome.nestedPending.cause === "missing_volume" ? (
                 <button
@@ -1722,13 +1781,7 @@ export default function QuickExtractApp() {
             <input
               type="checkbox"
               checked={openFolder}
-              onChange={(e) =>
-                void updateOptions({
-                  openFolder: e.target.checked,
-                  deleteArchive,
-                  closeOnDone,
-                })
-              }
+              onChange={(e) => void updateOptions({ openFolder: e.target.checked })}
             />
             <span>解压后打开文件夹</span>
           </label>
@@ -1736,13 +1789,7 @@ export default function QuickExtractApp() {
             <input
               type="checkbox"
               checked={deleteArchive}
-              onChange={(e) =>
-                void updateOptions({
-                  openFolder,
-                  deleteArchive: e.target.checked,
-                  closeOnDone,
-                })
-              }
+              onChange={(e) => void updateOptions({ deleteArchive: e.target.checked })}
             />
             <span>解压后删除压缩文件（移至{trashLabel}）</span>
           </label>
@@ -1750,13 +1797,7 @@ export default function QuickExtractApp() {
             <input
               type="checkbox"
               checked={closeOnDone}
-              onChange={(e) =>
-                void updateOptions({
-                  openFolder,
-                  deleteArchive,
-                  closeOnDone: e.target.checked,
-                })
-              }
+              onChange={(e) => void updateOptions({ closeOnDone: e.target.checked })}
             />
             <span>完成后自动关闭窗口</span>
           </label>

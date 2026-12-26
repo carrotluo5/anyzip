@@ -10,7 +10,7 @@ import type {
   PreviewProgressPayload,
   PreviewSummaryDto,
 } from "../types";
-import { CSS_MASK_SUPPORTED, errText, humanBytes, kindLabel } from "../utils";
+import { CSS_MASK_SUPPORTED, errText, humanBytes, isComposingKeyEvent, kindLabel } from "../utils";
 import { Drawer } from "./Drawer";
 import {
   AlertTriangleIcon,
@@ -72,11 +72,22 @@ export function PreviewDrawer({
   const [showPw, setShowPw] = useState(false);
 
   const activeIdRef = useRef<number | null>(null);
+  const requestSeqRef = useRef(0);
+  const loadingRef = useRef(false);
+
+  useEffect(() => {
+    loadingRef.current = loading;
+  }, [loading]);
 
   const cleanupSession = useCallback(() => {
+    requestSeqRef.current += 1;
     const id = activeIdRef.current;
+    const wasLoading = loadingRef.current;
     activeIdRef.current = null;
     if (id != null) {
+      if (wasLoading) {
+        void invoke("cancel_preview", { previewId: id }).catch(() => {});
+      }
       void invoke("close_preview", { previewId: id }).catch(() => {});
     }
   }, []);
@@ -84,6 +95,8 @@ export function PreviewDrawer({
   const startPreview = useCallback(
     async (targetPath: string, passwordOverride?: string | null) => {
       cleanupSession();
+      const seq = requestSeqRef.current;
+      loadingRef.current = true;
       setLoading(true);
       setProgress({ scanned: 0, totalBytes: 0 });
       setSummary(null);
@@ -99,8 +112,15 @@ export function PreviewDrawer({
           layout,
           outputRoot,
         });
+        if (seq !== requestSeqRef.current) {
+          void invoke("cancel_preview", { previewId }).catch(() => {});
+          void invoke("close_preview", { previewId }).catch(() => {});
+          return;
+        }
         activeIdRef.current = previewId;
       } catch (err) {
+        if (seq !== requestSeqRef.current) return;
+        loadingRef.current = false;
         setLoading(false);
         setProgress(null);
         setErrorMsg(errText(err));
@@ -162,15 +182,28 @@ export function PreviewDrawer({
   useEffect(() => {
     if (open && path) {
       setPw("");
+      setShowPw(false);
       void startPreview(path, null);
     } else if (!open) {
       cleanupSession();
+      loadingRef.current = false;
       setSummary(null);
       setErrorMsg(null);
       setLoading(false);
       setProgress(null);
+      setExpanded(new Set());
+      setFolderCache(new Map());
+      setShowConflicts(false);
+      setPw("");
+      setShowPw(false);
     }
   }, [open, path, startPreview, cleanupSession]);
+
+  useEffect(() => {
+    return () => {
+      cleanupSession();
+    };
+  }, [cleanupSession]);
 
   const handleCancel = useCallback(() => {
     const id = activeIdRef.current;
@@ -216,6 +249,7 @@ export function PreviewDrawer({
           return next;
         });
       } catch (err) {
+        if (activeIdRef.current !== previewId) return;
         setFolderCache((prev) => {
           const next = new Map(prev);
           const cur = next.get(parentPath);
@@ -230,20 +264,18 @@ export function PreviewDrawer({
 
   const toggleFolder = useCallback(
     (nodePath: string) => {
+      const willOpen = !expanded.has(nodePath);
       setExpanded((prev) => {
         const next = new Set(prev);
-        if (next.has(nodePath)) {
-          next.delete(nodePath);
-          return next;
-        }
-        next.add(nodePath);
-        if (!folderCache.has(nodePath)) {
-          void loadChildren(nodePath, 0);
-        }
+        if (next.has(nodePath)) next.delete(nodePath);
+        else next.add(nodePath);
         return next;
       });
+      if (willOpen && !folderCache.has(nodePath)) {
+        void loadChildren(nodePath, 0);
+      }
     },
-    [folderCache, loadChildren],
+    [expanded, folderCache, loadChildren],
   );
 
   function renderTreeRows(parentPath: string, depth: number): React.ReactNode {
@@ -260,7 +292,19 @@ export function PreviewDrawer({
                 className={`preview-node${node.isDir ? " dir" : ""}${node.conflict === "type_conflict" ? " conflict-type" : node.conflict === "file_exists" ? " conflict-file" : ""}`}
                 style={{ paddingLeft: `${10 + depth * 18}px` }}
                 onClick={node.isDir ? () => toggleFolder(node.path) : undefined}
+                onKeyDown={
+                  node.isDir
+                    ? (e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          toggleFolder(node.path);
+                        }
+                      }
+                    : undefined
+                }
                 role={node.isDir ? "button" : undefined}
+                tabIndex={node.isDir ? 0 : undefined}
+                aria-expanded={node.isDir ? isOpen : undefined}
               >
                 <span className="preview-node-lead">
                   {node.isDir ? (
@@ -488,6 +532,7 @@ export function PreviewDrawer({
                   value={pw}
                   onChange={(e) => setPw(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e)) return;
                     if (e.key === "Enter" && path && pw.length > 0) {
                       void startPreview(path, pw);
                     }

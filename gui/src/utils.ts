@@ -291,3 +291,50 @@ export function maskPassword(value: string): string {
   const count = Math.min(Math.max(value.length, 4), 12);
   return "•".repeat(count);
 }
+
+/** True when a keyboard event target is a form control or content-editable region. */
+export function isEditableTarget(target: EventTarget | null | undefined): boolean {
+  if (!target || typeof target !== "object") return false;
+  const candidate = target as { tagName?: unknown; isContentEditable?: unknown };
+  if (candidate.isContentEditable === true) return true;
+  if (typeof candidate.tagName !== "string") return false;
+  const tag = candidate.tagName.toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+/** True while an IME composition session is active (prevents swallowing Esc/Enter). */
+export function isComposingKeyEvent(event: {
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}): boolean {
+  const native = event.nativeEvent;
+  return Boolean(
+    event.isComposing ||
+      event.keyCode === 229 ||
+      native?.isComposing ||
+      native?.keyCode === 229,
+  );
+}
+
+/** Clamp (and flip when overflowing right/bottom) a floating menu inside viewport bounds. */
+export function clampMenuPosition(
+  x: number,
+  y: number,
+  menuWidth: number,
+  menuHeight: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  margin = 8,
+): { left: number; top: number } {
+  const safeW = Math.max(0, menuWidth);
+  const safeH = Math.max(0, menuHeight);
+  const maxLeft = Math.max(margin, viewportWidth - safeW - margin);
+  const maxTop = Math.max(margin, viewportHeight - safeH - margin);
+  const preferredLeft = x + safeW + margin > viewportWidth ? x - safeW : x;
+  const preferredTop = y + safeH + margin > viewportHeight ? y - safeH : y;
+  return {
+    left: Math.min(Math.max(margin, preferredLeft), maxLeft),
+    top: Math.min(Math.max(margin, preferredTop), maxTop),
+  };
+}

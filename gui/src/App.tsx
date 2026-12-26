@@ -38,6 +38,8 @@ import {
   formatEta,
   formatSpeed,
   humanBytes,
+  isComposingKeyEvent,
+  isEditableTarget,
   kindLabel,
   normalizeSettings,
   passwordStateLabel,
@@ -191,6 +193,9 @@ export default function App() {
   const autoStartRef = useRef<boolean>(autoStart);
   const settingsRef = useRef<Settings>(settings);
   const pendingAutoRunRef = useRef<{ keys: string[]; layout: LayoutMode | null } | null>(null);
+  const pendingAutoTimerRef = useRef<number | null>(null);
+  const resumeCheckInFlightRef = useRef<boolean>(false);
+  const conflictPromptRef = useRef<ConflictPromptDto | null>(null);
   const scanLifecycleRef = useRef<ScanLifecycleManager>(new ScanLifecycleManager());
   const openBurstBufferRef = useRef<OpenPathsPayload[]>([]);
   const openBurstTimerRef = useRef<number | null>(null);
@@ -255,14 +260,46 @@ export default function App() {
     liveCoalescerRef.current?.flushNow();
   }, []);
 
+  const openDrawer = useCallback((panel: Exclude<DrawerPanel, null>) => {
+    setContextMenu(null);
+    setPreviewPath(null);
+    setDrawer(panel);
+  }, []);
+
+  const toggleDrawer = useCallback((panel: Exclude<DrawerPanel, null>) => {
+    setContextMenu(null);
+    setPreviewPath(null);
+    setDrawer((cur) => (cur === panel ? null : panel));
+  }, []);
+
+  const openPreview = useCallback((path: string) => {
+    setContextMenu(null);
+    setDrawer(null);
+    setPreviewPath(path);
+  }, []);
+
+  const closeAllOverlays = useCallback(() => {
+    setContextMenu(null);
+    setPreviewPath(null);
+    setDrawer(null);
+  }, []);
+
   useEffect(() => {
     return () => {
+      if (pendingAutoTimerRef.current != null) {
+        window.clearTimeout(pendingAutoTimerRef.current);
+        pendingAutoTimerRef.current = null;
+      }
       progressCoalescerRef.current?.dispose();
       activityCoalescerRef.current?.dispose();
       logCoalescerRef.current?.dispose();
       liveCoalescerRef.current?.dispose();
     };
   }, []);
+
+  useEffect(() => {
+    conflictPromptRef.current = conflictPrompt;
+  }, [conflictPrompt]);
 
   useEffect(() => {
     runningRef.current = running;
@@ -555,7 +592,7 @@ export default function App() {
         rememberPassword: submittedRemember,
         settings: effective,
       };
-      setDrawer(null);
+      closeAllOverlays();
       pushLog("开始批次：共 " + files.length + " 个文件");
       try {
         await invoke("start_batch", { req });
@@ -570,14 +607,17 @@ export default function App() {
       } catch (error) {
         const text = errText(error);
         runningRef.current = false;
+        batchKeysRef.current = [];
+        setBatchKeys([]);
         setRunning(false);
         setPaused(false);
         setActivity("");
+        setThroughputText("");
         pushLog("启动失败: " + text);
         setToast("启动失败: " + text);
       }
     },
-    [password, rememberPassword, pushLog, loadPasswords, bumpList],
+    [password, rememberPassword, closeAllOverlays, pushLog, loadPasswords, bumpList],
   );
 
   const startPathsRef = useRef(startPaths);
@@ -605,7 +645,7 @@ export default function App() {
         }
         return;
       }
-      setDrawer(null);
+      closeAllOverlays();
       if (shouldAutoStart && runningRef.current && result.activeKeys.length > 0) {
         const prev = pendingAutoRunRef.current;
         const mergedKeys = Array.from(
@@ -643,7 +683,7 @@ export default function App() {
         );
       }
     },
-    [pushLog],
+    [closeAllOverlays, pushLog],
   );
 
   const addRaw = useCallback(
@@ -782,6 +822,10 @@ export default function App() {
 
   const reextractOne = useCallback(
     (path: string) => {
+      if (runningRef.current) {
+        setToast("当前批次仍在运行");
+        return;
+      }
       const existing = taskIndexRef.current.get(path);
       const rid = existing?.nestedPending?.resumeId;
       if (rid) {
@@ -819,6 +863,7 @@ export default function App() {
       }
       const removedTask = taskIndexRef.current.get(key);
       const rid = removedTask?.nestedPending?.resumeId;
+      setContextMenu((cur) => (cur && cur.task.key === key ? null : cur));
       if (taskIndexRef.current.removeKey(key)) {
         if (rid) {
           void invoke("release_pending_resumes", { resumeIds: [rid] }).catch(() => {});
@@ -851,18 +896,20 @@ export default function App() {
     async (task: Task, inlinePassword?: string | null, remember = false) => {
       const pending = task.nestedPending;
       if (!pending) return;
-      if (runningRef.current) {
-        setToast("已有批次正在运行");
+      if (runningRef.current || resumeCheckInFlightRef.current) {
+        if (runningRef.current) setToast("已有批次正在运行");
         return;
       }
       if (!pending.resumeId) {
         setToast("缺少可信的中间文件记录，请点击「重新开始」从原始压缩包重新解压");
         return;
       }
+      resumeCheckInFlightRef.current = true;
       try {
         const check = await invoke<NestedResumeCheckDto>("check_nested_resume", {
           resumeId: pending.resumeId,
         });
+        if (runningRef.current) return;
         if (!check.valid) {
           if (check.failureKind === "missing_volume") {
             const nextReason =
@@ -892,7 +939,15 @@ export default function App() {
       } catch (err) {
         setToast("检查中间文件失败: " + errText(err));
         return;
+      } finally {
+        resumeCheckInFlightRef.current = false;
       }
+
+      const prevSnap = taskIndexRef.current.get(task.key);
+      const prevStage = prevSnap?.stage;
+      const prevStageDetail = prevSnap?.stageDetail ?? null;
+      const prevLine = prevSnap?.line ?? null;
+      const prevPercent = prevSnap?.percent ?? null;
 
       progressCoalescerRef.current?.dispose();
       activityCoalescerRef.current?.dispose();
@@ -912,6 +967,7 @@ export default function App() {
       setActivity(`继续解压内层：${basename(pending.resumeEntry)}`);
       setRunning(true);
       setPaused(false);
+      closeAllOverlays();
       taskIndexRef.current.clearIds();
       patchByKey(task.key, {
         phase: "running",
@@ -941,11 +997,17 @@ export default function App() {
         setPaused(false);
         setActivity("");
         setThroughputText("");
-        patchByKey(task.key, { phase: "done" });
+        patchByKey(task.key, {
+          phase: "done",
+          stage: prevStage,
+          stageDetail: prevStageDetail,
+          line: prevLine,
+          percent: prevPercent,
+        });
         setToast("续接解压失败: " + errText(error));
       }
     },
-    [loadPasswords, patchByKey],
+    [closeAllOverlays, loadPasswords, patchByKey],
   );
 
   const reveal = useCallback(async (path: string | null | undefined) => {
@@ -1013,7 +1075,12 @@ export default function App() {
     if (pendingIds.length > 0) {
       void invoke("release_pending_resumes", { resumeIds: pendingIds }).catch(() => {});
     }
+    if (pendingAutoTimerRef.current != null) {
+      window.clearTimeout(pendingAutoTimerRef.current);
+      pendingAutoTimerRef.current = null;
+    }
     pendingAutoRunRef.current = null;
+    setContextMenu(null);
     idx.clear();
     liveRef.current = { ...EMPTY_COUNTS };
     bumpList();
@@ -1307,14 +1374,16 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === ",") {
+      if (isComposingKeyEvent(event) || isEditableTarget(event.target)) return;
+      if (conflictPromptRef.current) return;
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key === ",") {
         event.preventDefault();
-        setDrawer((cur) => (cur === "settings" ? null : "settings"));
+        toggleDrawer("settings");
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [toggleDrawer]);
 
   /* ---------- 后端事件 ---------- */
 
@@ -1345,7 +1414,7 @@ export default function App() {
           }
           if (!meta.closedDrawer && (batchRes.added > 0 || batchRes.requeued > 0)) {
             meta.closedDrawer = true;
-            setDrawer(null);
+            closeAllOverlays();
           }
         }
         setScanState(step.banner);
@@ -1388,6 +1457,7 @@ export default function App() {
       const unlistenConflict = await listen<ConflictPromptDto>("anyzip://conflict-prompt", (event) => {
         if (!disposed && event.payload) {
           progressCoalescerRef.current?.flushNow();
+          setContextMenu(null);
           setConflictPrompt(event.payload);
         }
       });
@@ -1731,7 +1801,11 @@ export default function App() {
           const nextKeys = pendingAuto.keys.filter((k) => queuedSet.has(k));
           if (nextKeys.length > 0) {
             const layoutOverride = pendingAuto.layout;
-            window.setTimeout(() => {
+            if (pendingAutoTimerRef.current != null) {
+              window.clearTimeout(pendingAutoTimerRef.current);
+            }
+            pendingAutoTimerRef.current = window.setTimeout(() => {
+              pendingAutoTimerRef.current = null;
               if (!runningRef.current) {
                 void startPathsRef.current(
                   nextKeys,
@@ -1755,13 +1829,26 @@ export default function App() {
       disposed = true;
       for (const unlisten of unsubs) unlisten();
     };
-  }, [addPaths, bumpList, finalizeAdded, flushCoalesced, loadHistory, pushLog, refreshInfo]);
+  }, [addPaths, bumpList, closeAllOverlays, finalizeAdded, flushCoalesced, loadHistory, pushLog, refreshInfo]);
 
   /* ---------- Tauri 拖放 ---------- */
 
   useEffect(() => {
     let disposed = false;
     const holder: { unlisten: null | (() => void) } = { unlisten: null };
+    const clearDrag = () => setDragging(false);
+    const onVisibility = () => {
+      if (document.hidden) clearDrag();
+    };
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") clearDrag();
+    };
+    window.addEventListener("blur", clearDrag);
+    window.addEventListener("dragend", clearDrag);
+    window.addEventListener("drop", clearDrag);
+    window.addEventListener("mousedown", clearDrag);
+    window.addEventListener("keydown", onEscape);
+    document.addEventListener("visibilitychange", onVisibility);
     try {
       getCurrentWebview()
         .onDragDropEvent((event) => {
@@ -1771,13 +1858,15 @@ export default function App() {
             return;
           }
           if (payload.type === "leave") {
-            setDragging(false);
+            clearDrag();
             return;
           }
           if (payload.type === "drop") {
-            setDragging(false);
+            clearDrag();
             if (payload.paths.length === 0) return;
             void addRaw(payload.paths, "拖放");
+          } else {
+            clearDrag();
           }
         })
         .then((unlisten) => {
@@ -1792,6 +1881,12 @@ export default function App() {
     }
     return () => {
       disposed = true;
+      window.removeEventListener("blur", clearDrag);
+      window.removeEventListener("dragend", clearDrag);
+      window.removeEventListener("drop", clearDrag);
+      window.removeEventListener("mousedown", clearDrag);
+      window.removeEventListener("keydown", onEscape);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (holder.unlisten) holder.unlisten();
     };
   }, [addRaw, pushLog]);
@@ -1812,10 +1907,14 @@ export default function App() {
         const state = await invoke<BatchState>("batch_state");
         if (cancelled) return;
         if (!state.running) {
+          flushCoalesced();
           runningRef.current = false;
+          resumeOriginKeyRef.current = null;
+          setConflictPrompt(null);
           setRunning(false);
           setPaused(false);
           setActivity("");
+          setThroughputText("");
           if (state.summary) {
             setSummary(state.summary);
             setSettledBatch(
@@ -1838,7 +1937,7 @@ export default function App() {
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
-  }, [running, refreshInfo]);
+  }, [running, flushCoalesced, refreshInfo]);
 
   useEffect(() => {
     if (!running) {
@@ -1984,7 +2083,8 @@ export default function App() {
             <button
               type="button"
               className={"nav-chip" + (drawer === "passwords" ? " active" : "")}
-              onClick={() => setDrawer((cur) => (cur === "passwords" ? null : "passwords"))}
+              aria-expanded={drawer === "passwords"}
+              onClick={() => toggleDrawer("passwords")}
               title="管理本地密码库"
             >
               <KeyIcon size={14} />
@@ -1995,9 +2095,11 @@ export default function App() {
             <button
               type="button"
               className={"nav-chip" + (drawer === "history" ? " active" : "")}
+              aria-expanded={drawer === "history"}
               onClick={() => {
-                setDrawer((cur) => (cur === "history" ? null : "history"));
-                void loadHistory();
+                const opening = drawer !== "history";
+                toggleDrawer("history");
+                if (opening) void loadHistory();
               }}
               title="查看本地解压历史"
             >
@@ -2008,7 +2110,8 @@ export default function App() {
             <button
               type="button"
               className={"nav-chip" + (drawer === "logs" ? " active" : "")}
-              onClick={() => setDrawer((cur) => (cur === "logs" ? null : "logs"))}
+              aria-expanded={drawer === "logs"}
+              onClick={() => toggleDrawer("logs")}
               title="查看运行日志"
             >
               <LogIcon size={14} />
@@ -2034,7 +2137,8 @@ export default function App() {
             <button
               type="button"
               className={"nav-chip" + (drawer === "settings" ? " active" : "")}
-              onClick={() => setDrawer((cur) => (cur === "settings" ? null : "settings"))}
+              aria-expanded={drawer === "settings"}
+              onClick={() => toggleDrawer("settings")}
               title="偏好设置 (Ctrl/Cmd + ,)"
             >
               <SettingsIcon size={14} />
@@ -2102,13 +2206,19 @@ export default function App() {
           throughputText={throughputText}
           activity={activity}
           skipNotice={skipNotice}
+          overlayOpen={
+            drawer !== null ||
+            previewPath !== null ||
+            conflictPrompt !== null ||
+            contextMenu !== null
+          }
           onPasswordChange={setPassword}
           onRememberPasswordChange={setRememberPassword}
           onAutoStartChange={changeAutoStart}
           onSettingsPatch={(patch) => void saveSettings({ ...settings, ...patch }, true)}
           onPickOutputDir={handleQuickPickOutputDir}
-          onOpenPasswords={() => setDrawer("passwords")}
-          onOpenSettings={() => setDrawer("settings")}
+          onOpenPasswords={() => openDrawer("passwords")}
+          onOpenSettings={() => openDrawer("settings")}
           onPickInput={(mode) => void pickInput(mode)}
           onStart={start}
           onPause={() => void pauseBatch()}
@@ -2126,7 +2236,7 @@ export default function App() {
           onReextractOne={reextractOne}
           onReveal={(p) => void reveal(p)}
           onInspect={(p) => void inspectFile(p)}
-          onPreview={(p) => setPreviewPath(p)}
+          onPreview={openPreview}
           onRemoveTask={removeTask}
           onToggleWarnings={toggleWarnings}
           onToggleVolumes={toggleVolumes}
@@ -2170,7 +2280,7 @@ export default function App() {
         onRefresh={loadHistory}
         onReveal={reveal}
         onReextract={(p) => {
-          setDrawer(null);
+          closeAllOverlays();
           void addRaw([p], "历史记录", { forceAutoStart: true });
         }}
         onRemoveOne={removeHistoryItem}
@@ -2192,7 +2302,7 @@ export default function App() {
         menu={contextMenu}
         running={running}
         onClose={() => setContextMenu(null)}
-        onPreview={(p) => setPreviewPath(p)}
+        onPreview={openPreview}
         onInspect={(p) => void inspectFile(p)}
         onExtractOrReextract={(task) => {
           if (task.phase === "done") reextractOne(task.path);

@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ConflictPromptDto } from "../types";
-import { basename, formatTimestamp, humanBytes } from "../utils";
+import { basename, formatTimestamp, humanBytes, isComposingKeyEvent } from "../utils";
 import { AlertTriangleIcon } from "./Icons";
 
 interface ConflictDialogProps {
@@ -8,23 +8,69 @@ interface ConflictDialogProps {
   onResolve: (conflictId: number, action: "overwrite" | "skip" | "rename" | "cancel", applyToBatch: boolean) => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function ConflictDialog({ prompt, onResolve }: ConflictDialogProps) {
   const [applyToBatch, setApplyToBatch] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const safeDefaultBtnRef = useRef<HTMLButtonElement | null>(null);
+  const prevFocusRef = useRef<HTMLElement | null>(null);
+  const isOpen = prompt !== null;
 
   useEffect(() => {
     setApplyToBatch(false);
-  }, [prompt?.id]);
+  }, [prompt?.id, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    if (document.activeElement instanceof HTMLElement) {
+      prevFocusRef.current = document.activeElement;
+    }
+    const raf = window.requestAnimationFrame(() => {
+      safeDefaultBtnRef.current?.focus();
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      const prev = prevFocusRef.current;
+      prevFocusRef.current = null;
+      if (prev && prev.isConnected) {
+        prev.focus();
+      }
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     if (!prompt) return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isComposingKeyEvent(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         onResolve(prompt.id, "skip", false);
+        return;
+      }
+      if (event.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement as HTMLElement | null;
+        if (event.shiftKey) {
+          if (!active || active === first || !dialogRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (!active || active === last || !dialogRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [prompt, onResolve]);
 
   if (!prompt) return null;
@@ -44,6 +90,7 @@ export function ConflictDialog({ prompt, onResolve }: ConflictDialogProps) {
   return (
     <div className="modal-overlay conflict-overlay" role="presentation">
       <div
+        ref={dialogRef}
         className="modal-box conflict-box"
         role="dialog"
         aria-modal="true"
@@ -129,6 +176,7 @@ export function ConflictDialog({ prompt, onResolve }: ConflictDialogProps) {
           </button>
           <div className="btn-group">
             <button
+              ref={safeDefaultBtnRef}
               type="button"
               className="btn-soft sm"
               onClick={() => onResolve(prompt.id, "skip", applyToBatch)}

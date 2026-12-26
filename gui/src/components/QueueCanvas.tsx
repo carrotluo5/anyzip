@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ConflictMode, LayoutMode, LiveCounts, Settings, Summary, Task } from "../types";
 import type { QueueFilter, QueueStats } from "../task-store";
-import { basename, CSS_MASK_SUPPORTED, humanBytes } from "../utils";
+import { basename, CSS_MASK_SUPPORTED, humanBytes, isComposingKeyEvent } from "../utils";
 import {
   ChevronDownIcon,
   EyeIcon,
@@ -50,6 +50,7 @@ interface QueueCanvasProps {
   throughputText: string;
   activity: string;
   skipNotice: string[] | null;
+  overlayOpen?: boolean;
   onPasswordChange: (value: string) => void;
   onRememberPasswordChange: (checked: boolean) => void;
   onAutoStartChange: (enabled: boolean) => void;
@@ -100,6 +101,7 @@ export function QueueCanvas({
   throughputText,
   activity,
   skipNotice,
+  overlayOpen = false,
   onPasswordChange,
   onRememberPasswordChange,
   onAutoStartChange,
@@ -137,6 +139,10 @@ export function QueueCanvas({
   const pwInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
+    if (overlayOpen) setPopover(null);
+  }, [overlayOpen]);
+
+  useEffect(() => {
     if (!popover) return;
     const onPointerDown = (event: MouseEvent) => {
       if (popoverHostRef.current && !popoverHostRef.current.contains(event.target as Node)) {
@@ -144,16 +150,18 @@ export function QueueCanvas({
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isComposingKeyEvent(event)) return;
       if (event.key === "Escape") {
+        event.preventDefault();
         event.stopPropagation();
         setPopover(null);
       }
     };
     window.addEventListener("mousedown", onPointerDown);
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("mousedown", onPointerDown);
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", onKeyDown, true);
     };
   }, [popover]);
 
@@ -299,10 +307,24 @@ export function QueueCanvas({
             </div>
           ) : null}
           <div className="empty-actions">
-            <button type="button" className="btn-primary" onClick={() => onPickInput("files")}>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => {
+                setPopover(null);
+                onPickInput("files");
+              }}
+            >
               选择文件
             </button>
-            <button type="button" className="btn-soft" onClick={() => onPickInput("folder")}>
+            <button
+              type="button"
+              className="btn-soft"
+              onClick={() => {
+                setPopover(null);
+                onPickInput("folder");
+              }}
+            >
               选择文件夹
             </button>
           </div>
@@ -314,6 +336,8 @@ export function QueueCanvas({
             <button
               type="button"
               className={`meta-pill${popover === "output" ? " active" : ""}`}
+              aria-haspopup="dialog"
+              aria-expanded={popover === "output"}
               onClick={() => setPopover((cur) => (cur === "output" ? null : "output"))}
               title={settings.outputRoot ?? "原压缩包所在目录"}
             >
@@ -323,7 +347,14 @@ export function QueueCanvas({
             </button>
           </div>
 
-          <button type="button" className="meta-pill" onClick={onOpenPasswords}>
+          <button
+            type="button"
+            className="meta-pill"
+            onClick={() => {
+              setPopover(null);
+              onOpenPasswords();
+            }}
+          >
             <KeyIcon size={13} />
             <span>密码库 · {passwordCount}</span>
           </button>
@@ -556,7 +587,9 @@ export function QueueCanvas({
                     value={password}
                     onChange={(e) => onPasswordChange(e.target.value)}
                     onKeyDown={(e) => {
+                      if (isComposingKeyEvent(e)) return;
                       if (e.key === "Enter") {
+                        e.preventDefault();
                         setPopover(null);
                         onStart();
                       }
@@ -600,6 +633,8 @@ export function QueueCanvas({
               className={`dock-pill${password.length > 0 ? " has-value" : ""}${
                 popover === "pw" ? " active" : ""
               }`}
+              aria-haspopup="dialog"
+              aria-expanded={popover === "pw"}
               onClick={() => setPopover((cur) => (cur === "pw" ? null : "pw"))}
             >
               <LockIcon size={13} />
@@ -612,9 +647,11 @@ export function QueueCanvas({
             {popover === "output" ? renderOutputPopover() : null}
             <button
               type="button"
-              className={`dock-pill${settings.outputRoot ? " has-value" : ""}${
+              className={`dock-pill dock-pill-output${settings.outputRoot ? " has-value" : ""}${
                 popover === "output" ? " active" : ""
               }`}
+              aria-haspopup="dialog"
+              aria-expanded={popover === "output"}
               onClick={() => setPopover((cur) => (cur === "output" ? null : "output"))}
               title={settings.outputRoot ?? "原压缩包所在目录"}
             >
@@ -644,7 +681,10 @@ export function QueueCanvas({
                 type="button"
                 className="btn-primary"
                 disabled={queuedCount === 0}
-                onClick={onStart}
+                onClick={() => {
+                  setPopover(null);
+                  onStart();
+                }}
               >
                 开始解压{queuedCount > 0 ? ` (${queuedCount})` : ""}
               </button>

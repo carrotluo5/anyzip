@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { flushSync } from "react-dom";
 import type { Task } from "../types";
 import { DEFAULT_ROW_HEIGHT, VariableHeightIndex } from "../virtual-list";
+import { isComposingKeyEvent, isEditableTarget } from "../utils";
 import { TaskRow, type InlinePwDraft } from "./TaskRow";
 
 interface VirtualTaskListProps {
@@ -25,13 +26,6 @@ interface VirtualTaskListProps {
 
 const OVERSCAN_ROWS = 10;
 const ESTIMATED_NESTED_ROW_HEIGHT = 138;
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-  return target.isContentEditable;
-}
 
 function measureRowHeight(el: HTMLElement, entry?: ResizeObserverEntry): number {
   if (entry && "borderBoxSize" in entry && entry.borderBoxSize) {
@@ -419,7 +413,7 @@ export function VirtualTaskList({
   }, [cancelBottomPin]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (isEditableTarget(e.target)) return;
+    if (isComposingKeyEvent(e) || isEditableTarget(e.target)) return;
     const el = scrollRef.current;
     if (!el || keys.length === 0) return;
     if (e.key === "ArrowUp" || e.key === "PageUp") {

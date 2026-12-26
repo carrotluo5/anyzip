@@ -1,7 +1,15 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Task } from "../types";
 import { isPasswordEmpty, primaryRevealTarget } from "../task-logic";
-import { CSS_MASK_SUPPORTED, humanBytes, kindLabel, passwordStateLabel, stageLabel, statusLabel } from "../utils";
+import {
+  CSS_MASK_SUPPORTED,
+  humanBytes,
+  isComposingKeyEvent,
+  kindLabel,
+  passwordStateLabel,
+  stageLabel,
+  statusLabel,
+} from "../utils";
 import {
   AlertCircleIcon,
   AlertTriangleIcon,
@@ -286,6 +294,7 @@ export const TaskRow = memo(function TaskRow({
               <button
                 type="button"
                 className={`split-chip${splitGroup.missingHint ? " warn" : ""}${volumesOpen ? " open" : ""}`}
+                aria-expanded={volumesOpen}
                 onClick={() => onToggleVolumes(task.key)}
                 title={splitGroup.missingHint ?? "点击展开/收起分卷列表"}
               >
@@ -312,12 +321,15 @@ export const TaskRow = memo(function TaskRow({
               {metaParts.join(" · ")}
             </span>
             {splitGroup?.missingHint ? (
-              <span className="split-missing-note">{splitGroup.missingHint}</span>
+              <span className="split-missing-note" title={splitGroup.missingHint}>
+                {splitGroup.missingHint}
+              </span>
             ) : null}
             {warnings.length > 0 ? (
               <button
                 type="button"
                 className={`warn-chip${warningsOpen ? " open" : ""}`}
+                aria-expanded={warningsOpen}
                 onClick={() => onToggleWarnings(task.key)}
               >
                 <AlertTriangleIcon size={12} />
@@ -444,8 +456,14 @@ export const TaskRow = memo(function TaskRow({
               value={inlinePw}
               onChange={(e) => setInlinePw(e.target.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") submitInlinePassword();
-                if (e.key === "Escape") cancelInlinePw();
+                if (isComposingKeyEvent(e)) return;
+                if (e.key === "Enter") {
+                  e.stopPropagation();
+                  submitInlinePassword();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  cancelInlinePw();
+                }
               }}
             />
             <button
@@ -527,7 +545,9 @@ export const TaskRow = memo(function TaskRow({
                   value={resumePw}
                   onChange={(e) => setResumePw(e.target.value)}
                   onKeyDown={(e) => {
+                    if (isComposingKeyEvent(e)) return;
                     if (!running && e.key === "Enter" && resumePw.length > 0) {
+                      e.stopPropagation();
                       onResumeNested(task, resumePw, resumeRemember);
                       clearResumeDraft();
                     }
