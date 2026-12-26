@@ -320,7 +320,7 @@ export const TaskRow = memo(function TaskRow({
             <span className="task-meta" title={metaParts.join(" · ")}>
               {metaParts.join(" · ")}
             </span>
-            {splitGroup?.missingHint ? (
+            {splitGroup?.missingHint && !task.reason?.includes(splitGroup.missingHint) ? (
               <span className="split-missing-note" title={splitGroup.missingHint}>
                 {splitGroup.missingHint}
               </span>

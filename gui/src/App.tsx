@@ -2018,6 +2018,18 @@ export default function App() {
     if (dir) void saveSettings({ ...settings, outputRoot: dir }, true);
   }, [pickOutputDir, saveSettings, settings]);
 
+  const openDrawerWidth = previewPath
+    ? 560
+    : drawer === "logs"
+      ? 540
+      : drawer === "history"
+        ? 520
+        : drawer === "settings"
+          ? 460
+          : drawer === "passwords"
+            ? 440
+            : 0;
+
   return (
     <div
       className={
@@ -2025,6 +2037,12 @@ export default function App() {
         (dragging ? " dragging" : "") +
         (customTitlebar ? " frameless" : "") +
         (maximized ? " maximized" : "")
+      }
+      data-drawer-open={openDrawerWidth > 0 ? "true" : undefined}
+      style={
+        openDrawerWidth > 0
+          ? ({ "--open-drawer-width": `${openDrawerWidth}px` } as React.CSSProperties)
+          : undefined
       }
     >
       {/* 一体化顶栏：Windows 使用单行自绘标题栏（消除重复图标与名称），macOS 仅保留版本与工具入口 */}
@@ -2347,7 +2365,11 @@ export default function App() {
         pushLog={pushLog}
       />
 
-      {toast ? <div className="toast">{toast}</div> : null}
+      {toast ? (
+        <div className="toast" role="status" aria-live="polite">
+          {toast}
+        </div>
+      ) : null}
     </div>
   );
 }
