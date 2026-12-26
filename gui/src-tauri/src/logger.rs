@@ -160,7 +160,10 @@ impl WriterState {
             eprintln!("[anyzip-gui] 打开日志文件失败：{err}");
             return;
         }
-        if self.needs_rotation() && self.rotate() {
+        if self.needs_rotation() {
+            // `rotate()` always clears `self.writer`, so reopen even when rename
+            // fails (backoff is already set) to avoid dropping this log line.
+            self.rotate();
             if let Err(err) = self.ensure_open() {
                 self.disk_unhealthy.store(true, Ordering::Release);
                 eprintln!("[anyzip-gui] 轮转后重开日志文件失败：{err}");
@@ -632,6 +635,36 @@ mod tests {
                 "missing entry {i}"
             );
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotation_failure_on_preexisting_oversized_log_keeps_first_line() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-logger-rotfail-reopen-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("app.log.1").join("blocker")).unwrap();
+        // Seed an oversized app.log before AsyncFileLogger opens it so the very
+        // first write takes the reopen -> needs_rotation() -> rotate() -> false path.
+        fs::write(dir.join("app.log"), vec![b'x'; 128]).unwrap();
+        let logger = AsyncFileLogger::new(dir.clone(), "app.log", 64);
+        logger.log_terminal("first-entry-after-reopen");
+        logger.log_terminal("second-entry-after-reopen");
+        logger.flush();
+        logger.shutdown();
+        let text = fs::read_to_string(dir.join("app.log")).unwrap();
+        assert!(
+            text.contains("first-entry-after-reopen"),
+            "first line dropped on failed rotation after reopen"
+        );
+        assert!(
+            text.contains("second-entry-after-reopen"),
+            "second line dropped on failed rotation after reopen"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
