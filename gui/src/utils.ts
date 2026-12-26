@@ -279,11 +279,13 @@ export function normalizeSettings(raw: Partial<Settings> | null | undefined): Se
   const merged: Settings = { ...DEFAULT_SETTINGS, ...(raw ?? {}) };
   const theme = merged.theme;
   const conflict = VALID_CONFLICT_MODES.includes(merged.conflict) ? merged.conflict : "rename";
+  const rawMirror = typeof merged.updateMirror === "string" ? merged.updateMirror.trim() : "";
   return {
     ...merged,
     theme: theme === "light" || theme === "dark" || theme === "system" ? theme : "system",
     concurrencyMode: merged.concurrencyMode === "auto" ? "auto" : "manual",
     conflict,
+    updateMirror: rawMirror.length > 0 ? rawMirror : "auto",
   };
 }
 

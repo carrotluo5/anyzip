@@ -49,6 +49,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_update_mirror() -> String {
+    "auto".to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -98,6 +102,9 @@ pub struct Settings {
     /// Automatically close the quick-extract popup on clean completion.
     #[serde(default = "default_true")]
     pub quick_close_on_done: bool,
+    /// Preferred update download route (`"auto"`, built-in mirror id, or `"direct"`).
+    #[serde(default = "default_update_mirror")]
+    pub update_mirror: String,
     /// Persisted settings schema version (see [`SETTINGS_VERSION`]).
     ///
     /// Missing in files written before v0.3.2 → `0` (field-level serde
@@ -132,6 +139,7 @@ impl Default for Settings {
             quick_open_folder: true,
             quick_delete_archive: false,
             quick_close_on_done: true,
+            update_mirror: default_update_mirror(),
             settings_version: SETTINGS_VERSION,
         }
     }
@@ -226,6 +234,11 @@ impl Settings {
                 self.output_root = Some(PathBuf::from(clean));
             }
         }
+        if self.update_mirror.trim().is_empty() {
+            self.update_mirror = default_update_mirror();
+        } else if self.update_mirror.trim().len() != self.update_mirror.len() {
+            self.update_mirror = self.update_mirror.trim().to_string();
+        }
         self.settings_version = self.settings_version.max(SETTINGS_VERSION);
     }
 
@@ -297,6 +310,7 @@ mod tests {
         assert!(s.quick_open_folder);
         assert!(!s.quick_delete_archive);
         assert!(s.quick_close_on_done);
+        assert_eq!(s.update_mirror, "auto");
     }
 
     #[test]
@@ -319,6 +333,7 @@ mod tests {
         assert!(s.quick_open_folder);
         assert!(!s.quick_delete_archive);
         assert!(s.quick_close_on_done);
+        assert_eq!(s.update_mirror, "auto");
         // Serialized keys stay camelCase for the GUI bridge.
         let out = serde_json::to_string(&s).unwrap();
         assert!(out.contains("\"outputRoot\""));
@@ -328,6 +343,7 @@ mod tests {
         assert!(out.contains("\"quickOpenFolder\""));
         assert!(out.contains("\"quickDeleteArchive\""));
         assert!(out.contains("\"quickCloseOnDone\""));
+        assert!(out.contains("\"updateMirror\":\"auto\""));
         assert!(!out.contains("output_root"));
     }
 

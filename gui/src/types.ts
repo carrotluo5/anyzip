@@ -279,6 +279,7 @@ export interface Settings {
   quickOpenFolder: boolean;
   quickDeleteArchive: boolean;
   quickCloseOnDone: boolean;
+  updateMirror: string;
   settingsVersion?: number;
 }
 
@@ -295,12 +296,20 @@ export interface AppInfo {
   customTitlebar?: boolean;
 }
 
+export interface UpdateMirrorOption {
+  id: string;
+  label: string;
+  prefix: string;
+}
+
 export interface UpdateConfig {
   repo: string;
   currentVersion: string;
   platform: string;
   manifestUrl: string;
   releasesUrl: string;
+  mirrors?: UpdateMirrorOption[];
+  envMirrorOverride?: string | null;
 }
 
 export interface UpdateCheckResult {
@@ -316,12 +325,14 @@ export interface UpdateCheckResult {
   assetSha256: string | null;
   packageKind: "update" | "full" | null;
   source: "manifest" | "github-api";
+  routeLabel?: string | null;
 }
 
 export interface UpdateProgressEvent {
   downloaded: number;
   total: number | null;
   percent: number | null;
+  routeLabel?: string | null;
 }
 
 export interface DownloadedUpdate {
@@ -330,6 +341,7 @@ export interface DownloadedUpdate {
   size: number;
   sha256: string;
   verified: boolean;
+  routeLabel?: string | null;
 }
 
 export interface ApplyUpdateResult {
@@ -505,6 +517,7 @@ export const DEFAULT_SETTINGS: Settings = {
   quickOpenFolder: true,
   quickDeleteArchive: false,
   quickCloseOnDone: true,
+  updateMirror: "auto",
   settingsVersion: 2,
 };
 

@@ -17,6 +17,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,72 @@ use zip::ZipArchive;
 pub const DEFAULT_REPO: &str = "carrotluo5/anyzip";
 pub const EVENT_UPDATE_PROGRESS: &str = "anyzip://update-progress";
 
+#[derive(Clone, Copy, Debug)]
+pub struct BuiltinMirror {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub prefix: &'static str,
+}
+
+/// Verified GitHub release acceleration mirrors, ordered by live latency and
+/// operator diversity. GitHub direct is always appended as the final fallback.
+pub const BUILTIN_MIRRORS: &[BuiltinMirror] = &[
+    BuiltinMirror {
+        id: "edgeone-gh-proxy",
+        label: "EdgeOne 加速 (gh-proxy.org)",
+        prefix: "https://edgeone.gh-proxy.org/",
+    },
+    BuiltinMirror {
+        id: "gh-proxy-org",
+        label: "gh-proxy.org",
+        prefix: "https://gh-proxy.org/",
+    },
+    BuiltinMirror {
+        id: "gh-proxy-com",
+        label: "gh-proxy.com",
+        prefix: "https://gh-proxy.com/",
+    },
+    BuiltinMirror {
+        id: "ghproxy-net",
+        label: "ghproxy.net",
+        prefix: "https://ghproxy.net/",
+    },
+    BuiltinMirror {
+        id: "wget-la",
+        label: "wget.la",
+        prefix: "https://wget.la/",
+    },
+];
+
+static LAST_GOOD_MIRROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn get_last_good_mirror() -> Option<String> {
+    LAST_GOOD_MIRROR
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+fn set_last_good_mirror(id: Option<String>) {
+    *LAST_GOOD_MIRROR.lock().unwrap_or_else(|p| p.into_inner()) = id;
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MirrorOption {
+    pub id: String,
+    pub label: String,
+    pub prefix: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DownloadRoute {
+    id: String,
+    label: String,
+    url: String,
+    is_mirror: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateConfig {
@@ -41,6 +108,8 @@ pub struct UpdateConfig {
     pub platform: String,
     pub manifest_url: String,
     pub releases_url: String,
+    pub mirrors: Vec<MirrorOption>,
+    pub env_mirror_override: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -58,6 +127,7 @@ pub struct UpdateCheckResult {
     pub asset_sha256: Option<String>,
     pub package_kind: Option<String>,
     pub source: String,
+    pub route_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -66,6 +136,7 @@ pub struct UpdateProgressEvent {
     pub downloaded: u64,
     pub total: Option<u64>,
     pub percent: Option<u8>,
+    pub route_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -76,6 +147,7 @@ pub struct DownloadedUpdate {
     pub size: u64,
     pub sha256: String,
     pub verified: bool,
+    pub route_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -155,16 +227,121 @@ fn configured_manifest_override() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn configured_mirror_override() -> Option<String> {
+    std::env::var("ANYZIP_UPDATE_MIRROR")
+        .ok()
+        .or_else(|| std::env::var("UPZIP_UPDATE_MIRROR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn is_valid_custom_mirror_prefix(raw: &str) -> bool {
+    matches!(url_host_and_path(raw.trim()), Some((host, _)) if !host.is_empty())
+}
+
+fn apply_mirror_prefix(prefix: &str, target_url: &str) -> String {
+    format!("{}/{target_url}", prefix.trim().trim_end_matches('/'))
+}
+
+fn push_builtin_route(out: &mut Vec<DownloadRoute>, mirror: &BuiltinMirror, target_url: &str) {
+    if out.iter().any(|r| r.id == mirror.id) {
+        return;
+    }
+    out.push(DownloadRoute {
+        id: mirror.id.to_string(),
+        label: mirror.label.to_string(),
+        url: apply_mirror_prefix(mirror.prefix, target_url),
+        is_mirror: true,
+    });
+}
+
+fn build_route_candidates(
+    target_url: &str,
+    mode: &str,
+    env_override: Option<&str>,
+    last_good_id: Option<&str>,
+) -> Vec<DownloadRoute> {
+    const GH_PREFIX: &str = "https://github.com/";
+    let is_github_https = target_url
+        .get(..GH_PREFIX.len())
+        .map(|p| p.eq_ignore_ascii_case(GH_PREFIX))
+        .unwrap_or(false);
+    if !is_github_https {
+        return vec![DownloadRoute {
+            id: "direct".to_string(),
+            label: "直连".to_string(),
+            url: target_url.to_string(),
+            is_mirror: false,
+        }];
+    }
+
+    let raw_sel = env_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mode.trim());
+    if raw_sel.eq_ignore_ascii_case("direct")
+        || raw_sel.eq_ignore_ascii_case("off")
+        || raw_sel.eq_ignore_ascii_case("none")
+    {
+        return vec![DownloadRoute {
+            id: "direct".to_string(),
+            label: "GitHub 直连".to_string(),
+            url: target_url.to_string(),
+            is_mirror: false,
+        }];
+    }
+
+    let mut out = Vec::with_capacity(BUILTIN_MIRRORS.len() + 2);
+    if is_valid_custom_mirror_prefix(raw_sel) {
+        if let Some((host, _)) = url_host_and_path(raw_sel) {
+            out.push(DownloadRoute {
+                id: "custom".to_string(),
+                label: format!("自定义镜像 ({host})"),
+                url: apply_mirror_prefix(raw_sel, target_url),
+                is_mirror: true,
+            });
+        }
+    } else if let Some(preferred) = BUILTIN_MIRRORS.iter().find(|m| m.id == raw_sel) {
+        push_builtin_route(&mut out, preferred, target_url);
+    } else if let Some(sticky_id) = last_good_id {
+        if let Some(sticky) = BUILTIN_MIRRORS.iter().find(|m| m.id == sticky_id) {
+            push_builtin_route(&mut out, sticky, target_url);
+        }
+    }
+
+    for mirror in BUILTIN_MIRRORS {
+        push_builtin_route(&mut out, mirror, target_url);
+    }
+
+    out.push(DownloadRoute {
+        id: "direct".to_string(),
+        label: "GitHub 直连".to_string(),
+        url: target_url.to_string(),
+        is_mirror: false,
+    });
+    out
+}
+
 fn build_config() -> UpdateConfig {
     let repo = configured_repo();
     let manifest_url = configured_manifest_override()
         .unwrap_or_else(|| format!("https://github.com/{repo}/releases/latest/download/latest.json"));
+    let mirrors = BUILTIN_MIRRORS
+        .iter()
+        .map(|m| MirrorOption {
+            id: m.id.to_string(),
+            label: m.label.to_string(),
+            prefix: m.prefix.to_string(),
+        })
+        .collect();
     UpdateConfig {
         current_version: env!("CARGO_PKG_VERSION").to_string(),
         platform: current_platform_key().to_string(),
         manifest_url,
         releases_url: format!("https://github.com/{repo}/releases"),
         repo,
+        mirrors,
+        env_mirror_override: configured_mirror_override(),
     }
 }
 
@@ -336,12 +513,26 @@ fn sanitize_asset_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-fn http_client(timeout: Duration) -> Result<reqwest::Client, String> {
+fn http_client(
+    connect_timeout: Duration,
+    read_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(format!("Anyzip/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .timeout(total_timeout)
         .build()
         .map_err(|error| format!("初始化 HTTP 客户端失败：{error}"))
+}
+
+fn is_html_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_ascii_lowercase().contains("text/html"))
+        .unwrap_or(false)
 }
 
 fn clean_version_tag(tag: &str) -> String {
@@ -381,7 +572,12 @@ fn parse_manifest_result(
     repo: &str,
     current_version: &str,
     platform_key: &str,
-) -> UpdateCheckResult {
+    extra_manifest_url: Option<&str>,
+    route_label: &str,
+) -> Result<UpdateCheckResult, String> {
+    if parse_semver(&manifest.version).is_none() {
+        return Err("更新清单中的版本号无效".into());
+    }
     let latest_version = clean_version_tag(&manifest.version);
     let has_update = is_newer_version(current_version, &latest_version);
     let release_url = manifest
@@ -394,7 +590,13 @@ fn parse_manifest_result(
         .map(select_manifest_package)
         .unwrap_or((None, None, None, None, None));
 
-    UpdateCheckResult {
+    if let Some(ref url) = asset_url {
+        if !is_allowed_github_url(url, repo, extra_manifest_url) {
+            return Err("更新清单中的下载地址不在允许范围内".into());
+        }
+    }
+
+    Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
         latest_version,
         has_update,
@@ -407,7 +609,8 @@ fn parse_manifest_result(
         asset_sha256,
         package_kind,
         source: "manifest".to_string(),
-    }
+        route_label: Some(route_label.to_string()),
+    })
 }
 
 fn pick_github_asset<'a>(assets: &'a [GithubAsset], platform_key: &str) -> Option<(&'a GithubAsset, &'static str)> {
@@ -483,19 +686,74 @@ pub fn update_config() -> UpdateConfig {
 }
 
 #[tauri::command]
-pub async fn check_for_update() -> Result<UpdateCheckResult, String> {
+pub async fn check_for_update(
+    state: tauri::State<'_, crate::AppState>,
+) -> Result<UpdateCheckResult, String> {
     let cfg = build_config();
-    let client = http_client(Duration::from_secs(20))?;
+    let mirror_mode = crate::lock(&state.settings).update_mirror.clone();
+    let env_mirror = configured_mirror_override();
+    let extra_manifest = configured_manifest_override();
+    let mirror_client = http_client(
+        Duration::from_secs(4),
+        Duration::from_secs(6),
+        Duration::from_secs(8),
+    )?;
+    let direct_client = http_client(
+        Duration::from_secs(8),
+        Duration::from_secs(12),
+        Duration::from_secs(15),
+    )?;
 
-    // 1. Prefer direct latest.json manifest (does not consume GitHub REST API quota).
-    if let Ok(resp) = client.get(&cfg.manifest_url).send().await {
-        if resp.status().is_success() {
-            if let Ok(manifest) = resp.json::<LatestManifest>().await {
-                return Ok(parse_manifest_result(
-                    manifest,
-                    &cfg.repo,
-                    &cfg.current_version,
-                    &cfg.platform,
+    // 1. Prefer direct latest.json manifest via acceleration mirrors, falling back to GitHub direct.
+    let routes = build_route_candidates(
+        &cfg.manifest_url,
+        &mirror_mode,
+        env_mirror.as_deref(),
+        get_last_good_mirror().as_deref(),
+    );
+    for route in routes {
+        let client = if route.is_mirror {
+            &mirror_client
+        } else {
+            &direct_client
+        };
+        let attempt: Result<UpdateCheckResult, String> = async {
+            let resp = client
+                .get(&route.url)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            if is_html_content_type(resp.headers()) {
+                return Err("返回了 HTML 页面而非 JSON 清单".into());
+            }
+            let manifest: LatestManifest = resp.json().await.map_err(|e| e.to_string())?;
+            parse_manifest_result(
+                manifest,
+                &cfg.repo,
+                &cfg.current_version,
+                &cfg.platform,
+                extra_manifest.as_deref(),
+                &route.label,
+            )
+        }
+        .await;
+
+        match attempt {
+            Ok(result) => {
+                set_last_good_mirror(route.is_mirror.then(|| route.id.clone()));
+                crate::append_log_line(&format!(
+                    "检查更新成功：v{}（线路：{}）",
+                    result.latest_version, route.label
+                ));
+                return Ok(result);
+            }
+            Err(err) => {
+                crate::append_log_line(&format!(
+                    "检查更新线路失败（{}）：{}，尝试下一线路",
+                    route.label, err
                 ));
             }
         }
@@ -503,7 +761,7 @@ pub async fn check_for_update() -> Result<UpdateCheckResult, String> {
 
     // 2. Fallback to GitHub Releases REST API (handles older releases without latest.json).
     let api_url = format!("https://api.github.com/repos/{}/releases/latest", cfg.repo);
-    let resp = client
+    let resp = direct_client
         .get(&api_url)
         .header("Accept", "application/vnd.github+json")
         .send()
@@ -556,12 +814,14 @@ pub async fn check_for_update() -> Result<UpdateCheckResult, String> {
         asset_sha256: None,
         package_kind,
         source: "github-api".to_string(),
+        route_label: Some("GitHub API（直连兜底）".to_string()),
     })
 }
 
 #[tauri::command]
 pub async fn download_update(
     app: AppHandle,
+    state: tauri::State<'_, crate::AppState>,
     url: String,
     asset_name: String,
     expected_sha256: Option<String>,
@@ -576,120 +836,169 @@ pub async fn download_update(
     let dir = updates_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("创建更新目录失败：{error}"))?;
     let final_path = dir.join(&safe_name);
-    let part_path = unique_part_path(&dir, &safe_name);
 
-    let client = http_client(Duration::from_secs(600))?;
-    let mut resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|error| format!("下载更新失败：{error}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载更新失败（HTTP {}）", resp.status()));
-    }
-    let total = resp.content_length();
-
-    let result: Result<(u64, String), String> = async {
-        let file = File::create(&part_path).map_err(|e| format!("创建临时文件失败：{e}"))?;
-        let mut writer = BufWriter::new(file);
-        let mut hasher = Sha256::new();
-        let mut downloaded: u64 = 0;
-        let mut last_emit = Instant::now() - Duration::from_secs(1);
-        let mut last_pct: Option<u8> = None;
-
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|error| format!("读取更新流失败：{error}"))?
-        {
-            writer
-                .write_all(&chunk)
-                .map_err(|e| format!("写入更新包失败：{e}"))?;
-            hasher.update(&chunk);
-            downloaded += chunk.len() as u64;
-
-            let pct = total
-                .filter(|t| *t > 0)
-                .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-            if pct != last_pct || last_emit.elapsed() >= Duration::from_millis(120) {
-                last_pct = pct;
-                last_emit = Instant::now();
-                let _ = app.emit(
-                    EVENT_UPDATE_PROGRESS,
-                    UpdateProgressEvent {
-                        downloaded,
-                        total,
-                        percent: pct,
-                    },
-                );
-            }
-        }
-        writer.flush().map_err(|e| format!("刷新文件失败：{e}"))?;
-        let digest = hex::encode(hasher.finalize());
-        Ok((downloaded, digest))
-    }
-    .await;
-
-    let (size, sha256) = match result {
-        Ok(v) => v,
-        Err(err) => {
-            let _ = fs::remove_file(&part_path);
-            return Err(err);
-        }
-    };
-
-    if let Some(expected_len) = total {
-        if size != expected_len {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "更新包下载不完整（预期 {expected_len} 字节，实际 {size} 字节）"
-            ));
-        }
-    }
-
+    let mirror_mode = crate::lock(&state.settings).update_mirror.clone();
+    let env_mirror = configured_mirror_override();
+    let routes = build_route_candidates(
+        &url,
+        &mirror_mode,
+        env_mirror.as_deref(),
+        get_last_good_mirror().as_deref(),
+    );
+    let mirror_client = http_client(
+        Duration::from_secs(8),
+        Duration::from_secs(25),
+        Duration::from_secs(600),
+    )?;
+    let direct_client = http_client(
+        Duration::from_secs(12),
+        Duration::from_secs(45),
+        Duration::from_secs(600),
+    )?;
     let expected_norm = expected_sha256
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    let verified = if let Some(ref exp) = expected_norm {
-        if exp != &sha256 {
-            let _ = fs::remove_file(&part_path);
-            return Err(format!(
-                "更新包 SHA-256 校验失败（预期 {}，实际 {}）",
-                &exp[..exp.len().min(12)],
-                &sha256[..sha256.len().min(12)]
-            ));
+
+    let mut last_err = String::from("没有可用的更新线路");
+    for route in routes {
+        let client = if route.is_mirror {
+            &mirror_client
+        } else {
+            &direct_client
+        };
+        let part_path = unique_part_path(&dir, &safe_name);
+        let _ = app.emit(
+            EVENT_UPDATE_PROGRESS,
+            UpdateProgressEvent {
+                downloaded: 0,
+                total: None,
+                percent: Some(0),
+                route_label: Some(route.label.clone()),
+            },
+        );
+
+        let attempt: Result<(u64, String, bool), String> = async {
+            let mut resp = client
+                .get(&route.url)
+                .send()
+                .await
+                .map_err(|error| format!("下载更新失败：{error}"))?;
+            if !resp.status().is_success() {
+                return Err(format!("下载更新失败（HTTP {}）", resp.status()));
+            }
+            if is_html_content_type(resp.headers()) {
+                return Err("镜像返回了 HTML 错误页而非更新包".into());
+            }
+            let total = resp.content_length();
+            let file = File::create(&part_path).map_err(|e| format!("创建临时文件失败：{e}"))?;
+            let mut writer = BufWriter::new(file);
+            let mut hasher = Sha256::new();
+            let mut downloaded: u64 = 0;
+            let mut last_emit = Instant::now() - Duration::from_secs(1);
+            let mut last_pct: Option<u8> = None;
+
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|error| format!("读取更新流失败：{error}"))?
+            {
+                writer
+                    .write_all(&chunk)
+                    .map_err(|e| format!("写入更新包失败：{e}"))?;
+                hasher.update(&chunk);
+                downloaded += chunk.len() as u64;
+
+                let pct = total
+                    .filter(|t| *t > 0)
+                    .map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
+                if pct != last_pct || last_emit.elapsed() >= Duration::from_millis(120) {
+                    last_pct = pct;
+                    last_emit = Instant::now();
+                    let _ = app.emit(
+                        EVENT_UPDATE_PROGRESS,
+                        UpdateProgressEvent {
+                            downloaded,
+                            total,
+                            percent: pct,
+                            route_label: Some(route.label.clone()),
+                        },
+                    );
+                }
+            }
+            writer.flush().map_err(|e| format!("刷新文件失败：{e}"))?;
+            let digest = hex::encode(hasher.finalize());
+
+            if let Some(expected_len) = total {
+                if downloaded != expected_len {
+                    return Err(format!(
+                        "更新包下载不完整（预期 {expected_len} 字节，实际 {downloaded} 字节）"
+                    ));
+                }
+            }
+
+            let verified = if let Some(ref exp) = expected_norm {
+                if exp != &digest {
+                    return Err(format!(
+                        "更新包 SHA-256 校验失败（预期 {}，实际 {}）",
+                        &exp[..exp.len().min(12)],
+                        &digest[..digest.len().min(12)]
+                    ));
+                }
+                true
+            } else {
+                false
+            };
+
+            Ok((downloaded, digest, verified))
         }
-        true
-    } else {
-        false
-    };
+        .await;
 
-    fs::rename(&part_path, &final_path).map_err(|error| {
-        let _ = fs::remove_file(&part_path);
-        format!("保存更新包失败：{error}")
-    })?;
+        let (size, sha256, verified) = match attempt {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = fs::remove_file(&part_path);
+                crate::append_log_line(&format!(
+                    "下载更新线路失败（{}）：{}，尝试下一线路",
+                    route.label, err
+                ));
+                last_err = err;
+                continue;
+            }
+        };
 
-    let _ = app.emit(
-        EVENT_UPDATE_PROGRESS,
-        UpdateProgressEvent {
-            downloaded: size,
-            total: Some(size),
-            percent: Some(100),
-        },
-    );
+        fs::rename(&part_path, &final_path).map_err(|error| {
+            let _ = fs::remove_file(&part_path);
+            format!("保存更新包失败：{error}")
+        })?;
 
-    crate::append_log_line(&format!(
-        "下载更新包完成：{}（{} B，sha256={}，verified={}）",
-        safe_name, size, sha256, verified
-    ));
+        set_last_good_mirror(route.is_mirror.then(|| route.id.clone()));
 
-    Ok(DownloadedUpdate {
-        path: final_path.to_string_lossy().into_owned(),
-        asset_name: safe_name,
-        size,
-        sha256,
-        verified,
-    })
+        let _ = app.emit(
+            EVENT_UPDATE_PROGRESS,
+            UpdateProgressEvent {
+                downloaded: size,
+                total: Some(size),
+                percent: Some(100),
+                route_label: Some(route.label.clone()),
+            },
+        );
+
+        crate::append_log_line(&format!(
+            "下载更新包完成：{}（{} B，sha256={}，verified={}，线路={}）",
+            safe_name, size, sha256, verified, route.label
+        ));
+
+        return Ok(DownloadedUpdate {
+            path: final_path.to_string_lossy().into_owned(),
+            asset_name: safe_name,
+            size,
+            sha256,
+            verified,
+            route_label: Some(route.label),
+        });
+    }
+
+    Err(format!("所有更新线路均下载失败，最后错误：{last_err}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -1031,13 +1340,22 @@ mod tests {
           }
         }"#;
         let manifest: LatestManifest = serde_json::from_str(json).unwrap();
-        let res = parse_manifest_result(manifest, DEFAULT_REPO, "0.4.1", "windows-x86_64");
+        let res = parse_manifest_result(
+            manifest,
+            DEFAULT_REPO,
+            "0.4.1",
+            "windows-x86_64",
+            None,
+            "EdgeOne 加速 (gh-proxy.org)",
+        )
+        .unwrap();
         assert!(res.has_update);
         assert_eq!(res.latest_version, "0.4.2");
         assert_eq!(res.asset_name.as_deref(), Some("Anyzip-0.4.2-win-x64-update.zip"));
         assert_eq!(res.package_kind.as_deref(), Some("update"));
         assert_eq!(res.asset_sha256.as_deref(), Some("abc123"));
         assert_eq!(res.asset_size, Some(12345));
+        assert_eq!(res.route_label.as_deref(), Some("EdgeOne 加速 (gh-proxy.org)"));
     }
 
     #[test]
@@ -1161,5 +1479,119 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.to_string_lossy().ends_with(".part"));
         assert!(b.to_string_lossy().ends_with(".part"));
+    }
+
+    #[test]
+    fn route_candidates_prefer_mirrors_then_github_fallback_in_auto_mode() {
+        let target = "https://github.com/carrotluo5/anyzip/releases/latest/download/latest.json";
+        let routes = build_route_candidates(target, "auto", None, None);
+        assert_eq!(routes.len(), BUILTIN_MIRRORS.len() + 1);
+        assert_eq!(routes[0].id, BUILTIN_MIRRORS[0].id);
+        assert!(routes[0].is_mirror);
+        assert_eq!(
+            routes[0].url,
+            format!("{}{}", BUILTIN_MIRRORS[0].prefix, target)
+        );
+        let last = routes.last().unwrap();
+        assert_eq!(last.id, "direct");
+        assert!(!last.is_mirror);
+        assert_eq!(last.url, target);
+    }
+
+    #[test]
+    fn route_candidates_promote_last_good_mirror_first() {
+        let target = "https://github.com/carrotluo5/anyzip/releases/download/v0.7.2/Anyzip.dmg";
+        let routes = build_route_candidates(target, "auto", None, Some("ghproxy-net"));
+        assert_eq!(routes[0].id, "ghproxy-net");
+        assert_eq!(routes.iter().filter(|r| r.id == "ghproxy-net").count(), 1);
+        assert_eq!(routes.last().unwrap().id, "direct");
+    }
+
+    #[test]
+    fn route_candidates_respect_selected_mirror_and_direct_mode() {
+        let target = "https://github.com/carrotluo5/anyzip/releases/download/v0.7.2/Anyzip.dmg";
+        let selected = build_route_candidates(target, "wget-la", None, Some("ghproxy-net"));
+        assert_eq!(selected[0].id, "wget-la");
+        assert_eq!(selected.last().unwrap().id, "direct");
+
+        let direct = build_route_candidates(target, "direct", None, Some("ghproxy-net"));
+        assert_eq!(direct.len(), 1);
+        assert_eq!(direct[0].id, "direct");
+
+        let env_direct = build_route_candidates(target, "auto", Some("off"), None);
+        assert_eq!(env_direct.len(), 1);
+        assert_eq!(env_direct[0].id, "direct");
+    }
+
+    #[test]
+    fn route_candidates_support_custom_https_env_mirror_and_reject_http() {
+        let target = "https://github.com/carrotluo5/anyzip/releases/latest/download/latest.json";
+        let custom = build_route_candidates(
+            target,
+            "auto",
+            Some("https://mirror.example.com/proxy"),
+            None,
+        );
+        assert_eq!(custom[0].id, "custom");
+        assert_eq!(custom[0].label, "自定义镜像 (mirror.example.com)");
+        assert_eq!(
+            custom[0].url,
+            format!("https://mirror.example.com/proxy/{target}")
+        );
+
+        let insecure =
+            build_route_candidates(target, "auto", Some("http://evil.example.com/"), None);
+        assert_eq!(insecure[0].id, BUILTIN_MIRRORS[0].id);
+        assert!(insecure.iter().all(|r| r.id != "custom"));
+    }
+
+    #[test]
+    fn route_candidates_do_not_wrap_non_github_urls() {
+        let target = "https://objects.githubusercontent.com/some/asset.zip";
+        let routes = build_route_candidates(target, "auto", None, Some("gh-proxy-org"));
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].id, "direct");
+        assert_eq!(routes[0].url, target);
+    }
+
+    #[test]
+    fn parse_manifest_rejects_untrusted_asset_url_and_invalid_version() {
+        let bad_url_json = r#"{
+          "version": "0.9.0",
+          "platforms": {
+            "windows-x86_64": {
+              "update_asset": "Anyzip.zip",
+              "update_url": "https://evil.example.com/Anyzip.zip"
+            }
+          }
+        }"#;
+        let bad_url: LatestManifest = serde_json::from_str(bad_url_json).unwrap();
+        assert!(
+            parse_manifest_result(bad_url, DEFAULT_REPO, "0.7.2", "windows-x86_64", None, "m")
+                .is_err()
+        );
+
+        let bad_ver_json = r#"{"version": "not-semver", "platforms": {}}"#;
+        let bad_ver: LatestManifest = serde_json::from_str(bad_ver_json).unwrap();
+        assert!(
+            parse_manifest_result(bad_ver, DEFAULT_REPO, "0.7.2", "windows-x86_64", None, "m")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn html_content_type_detection_rejects_proxy_error_pages() {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        assert!(is_html_content_type(&headers));
+
+        headers.insert(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        );
+        assert!(!is_html_content_type(&headers));
     }
 }

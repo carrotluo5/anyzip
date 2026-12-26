@@ -678,7 +678,9 @@ export function SettingsDrawer({
       onUpdateAvailableChange(res.hasUpdate);
       setUpdateStatus(res.hasUpdate ? "available" : "up-to-date");
       pushLog(
-        `检查更新：当前 v${res.currentVersion}，最新 v${res.latestVersion}（${res.source}）`,
+        `检查更新：当前 v${res.currentVersion}，最新 v${res.latestVersion}（${
+          res.routeLabel ? `${res.source} · ${res.routeLabel}` : res.source
+        }）`,
       );
       if (!res.hasUpdate) {
         notify(`已是最新版本 v${res.currentVersion}`);
@@ -709,6 +711,11 @@ export function SettingsDrawer({
       if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
       setDownloadedUpdate(res);
       setUpdateStatus("downloaded");
+      pushLog(
+        `下载更新完成：${res.assetName}（${humanBytes(res.size)}${
+          res.routeLabel ? `，线路：${res.routeLabel}` : ""
+        }）`,
+      );
       notify(`更新包下载完成 (${humanBytes(res.size)})`);
     } catch (error) {
       if (!mountedRef.current || updateReqSeqRef.current !== seq) return;
@@ -1412,7 +1419,7 @@ export function SettingsDrawer({
                     当前版本 <span className="mono">v{currentVer}</span>
                   </div>
                   <div className="sd-hint">
-                    来源：{updateConfig?.repo ?? "carrotluo5/anyzip"} · GitHub Releases
+                    来源：{updateConfig?.repo ?? "carrotluo5/anyzip"} · 默认优先加速镜像，GitHub 兜底
                   </div>
                 </div>
                 <button
@@ -1426,13 +1433,42 @@ export function SettingsDrawer({
                 </button>
               </div>
 
+              <div className="sd-divider" />
+              <div className="sd-field">
+                <label className="sd-label" htmlFor="sd-update-mirror-select">
+                  更新线路
+                </label>
+                <select
+                  id="sd-update-mirror-select"
+                  className="sd-select"
+                  value={settings.updateMirror}
+                  disabled={busyUpdating || Boolean(updateConfig?.envMirrorOverride)}
+                  onChange={(e) => commitImmediate({ updateMirror: e.target.value })}
+                >
+                  <option value="auto">加速镜像优先（自动切换，GitHub 兜底）</option>
+                  {(updateConfig?.mirrors ?? []).map((mirror) => (
+                    <option key={mirror.id} value={mirror.id}>
+                      {mirror.label}（失败自动兜底）
+                    </option>
+                  ))}
+                  <option value="direct">仅 GitHub 直连</option>
+                </select>
+                {updateConfig?.envMirrorOverride ? (
+                  <div className="sd-hint">
+                    当前由环境变量 ANYZIP_UPDATE_MIRROR 覆盖：{updateConfig.envMirrorOverride}
+                  </div>
+                ) : null}
+              </div>
+
               {updateStatus === "up-to-date" && updateInfo ? (
                 <div className="sd-banner ok" role="status" aria-live="polite">
                   <span className="sd-banner-text">
                     <CheckCircleIcon size={13} />
                     <span>
                       已是最新版本（v{updateInfo.latestVersion} ·{" "}
-                      {updateInfo.source === "manifest" ? "清单" : "GitHub API"}）
+                      {updateInfo.routeLabel ??
+                        (updateInfo.source === "manifest" ? "清单" : "GitHub API")}
+                      ）
                     </span>
                   </span>
                   <button type="button" className="link-btn" onClick={() => void handleOpenReleasePage()}>
@@ -1501,7 +1537,9 @@ export function SettingsDrawer({
                       </div>
                       <div className="sd-progress-meta">
                         <span>
-                          正在下载 {updateInfo.assetName ?? "更新包"}…{" "}
+                          {updateProgress?.routeLabel
+                            ? `正在通过 ${updateProgress.routeLabel} 下载 ${updateInfo.assetName ?? "更新包"}… `
+                            : `正在下载 ${updateInfo.assetName ?? "更新包"}… `}
                           {humanBytes(updateProgress?.downloaded ?? 0)}
                           {updateProgress?.total ? ` / ${humanBytes(updateProgress.total)}` : ""}
                         </span>
@@ -1536,6 +1574,11 @@ export function SettingsDrawer({
                       >
                         {downloadedUpdate.verified ? "SHA-256 已校验" : "已就绪"}
                       </span>
+                      {downloadedUpdate.routeLabel ? (
+                        <span className="sd-badge neutral" title="本次下载所用线路">
+                          {downloadedUpdate.routeLabel}
+                        </span>
+                      ) : null}
                     </div>
                   ) : updateStatus === "applying" ? (
                     <div className="sd-banner ok" role="status" aria-live="polite">
