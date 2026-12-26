@@ -122,7 +122,7 @@ where
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if name.starts_with(crate::TMP_PREFIX) {
+            if name.starts_with(crate::TMP_PREFIX) || name.starts_with(crate::LEGACY_TMP_PREFIX) {
                 continue;
             }
             dirs_scanned += 1;
@@ -149,7 +149,10 @@ where
                     let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
                     dir_files.push((child.clone(), size));
                     let file_name = entry.file_name().to_string_lossy().to_string();
-                    if file_name.starts_with(crate::TMP_PREFIX) || file_name == ".DS_Store" {
+                    if file_name.starts_with(crate::TMP_PREFIX)
+                        || file_name.starts_with(crate::LEGACY_TMP_PREFIX)
+                        || file_name == ".DS_Store"
+                    {
                         continue;
                     }
                     candidate_files.push((child, size));
@@ -218,7 +221,10 @@ where
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if name.starts_with(crate::TMP_PREFIX) || name == ".DS_Store" {
+            if name.starts_with(crate::TMP_PREFIX)
+                || name.starts_with(crate::LEGACY_TMP_PREFIX)
+                || name == ".DS_Store"
+            {
                 continue;
             }
             let size = meta.len();
@@ -969,6 +975,44 @@ mod tests {
         assert!(cancelled);
         assert!(entries.is_empty());
         assert_eq!(idx.dir_read_count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_skips_current_and_legacy_staging_prefixes() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-queue-staging-skip-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(dir.join(".anyzip-tmp-1")).unwrap();
+        fs::create_dir_all(dir.join(".upzip-tmp-2")).unwrap();
+        fs::write(dir.join(".anyzip-tmp-1").join("staged.zip"), b"x").unwrap();
+        fs::write(dir.join(".upzip-tmp-2").join("staged.zip"), b"x").unwrap();
+        fs::write(dir.join(".upzip-tmp-file"), b"x").unwrap();
+        fs::write(dir.join("real.zip"), b"ok").unwrap();
+
+        let (entries, _, cancelled) = scan_inputs_streaming(
+            std::slice::from_ref(&dir),
+            true,
+            None,
+            64,
+            &CancelToken::new(),
+            |_, _, _| {},
+        );
+        assert!(!cancelled);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, dir.join("real.zip"));
+
+        let (explicit, _, _) = scan_inputs_streaming(
+            &[dir.join(".upzip-tmp-file"), dir.join("real.zip")],
+            false,
+            None,
+            64,
+            &CancelToken::new(),
+            |_, _, _| {},
+        );
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].path, dir.join("real.zip"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

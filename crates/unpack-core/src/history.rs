@@ -63,6 +63,12 @@ struct HistoryFile {
     records: VecDeque<HistoryRecord>,
 }
 
+#[derive(Debug, Serialize)]
+struct HistoryFileRef<'a> {
+    version: u32,
+    records: &'a VecDeque<HistoryRecord>,
+}
+
 impl Default for HistoryFile {
     fn default() -> Self {
         Self {
@@ -339,6 +345,23 @@ impl HistoryStore {
         }
     }
 
+    /// Remove a record and atomically persist immediately. On save failure,
+    /// restores the record in memory so UI state stays consistent with disk.
+    pub fn remove_and_save(&mut self, id: &str) -> Result<bool, String> {
+        let Some(pos) = self.records.iter().position(|r| r.id == id) else {
+            return Ok(false);
+        };
+        let prev_dirty = self.dirty;
+        let removed = self.records.remove(pos).expect("position validated");
+        self.dirty = true;
+        if let Err(err) = self.save() {
+            self.records.insert(pos, removed);
+            self.dirty = prev_dirty;
+            return Err(err);
+        }
+        Ok(true)
+    }
+
     pub fn clear(&mut self) -> usize {
         let removed = self.records.len();
         self.records.clear();
@@ -354,10 +377,25 @@ impl HistoryStore {
         removed
     }
 
+    /// Delete the backing file first and clear memory only on success (or when
+    /// the file does not exist). Surfaces I/O errors instead of silently
+    /// reporting a cleared state that reappears after restart.
+    pub fn try_clear(&mut self) -> Result<usize, String> {
+        if let Err(err) = std::fs::remove_file(&self.path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!("清空历史记录失败：{err}"));
+            }
+        }
+        let removed = self.records.len();
+        self.records.clear();
+        self.dirty = false;
+        Ok(removed)
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
-        let payload = HistoryFile {
+        let payload = HistoryFileRef {
             version: 1,
-            records: self.records.clone(),
+            records: &self.records,
         };
         let json =
             serde_json::to_vec_pretty(&payload).map_err(|e| format!("序列化历史记录失败：{e}"))?;
@@ -484,6 +522,37 @@ mod tests {
         assert_eq!(rec.error_kind.as_deref(), Some("crc_failed"));
         assert_eq!(rec.source_path, r"D:\samples\broken.zip");
         assert_eq!(rec.dest_path.as_deref(), Some(r"D:\out\broken"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_and_save_rolls_back_and_try_clear_surfaces_io_errors() {
+        let dir = temp_dir("atomic-errors");
+        // Point history path at a directory so both atomic rename and remove_file fail.
+        let bad_path = dir.join("history-dir");
+        std::fs::create_dir_all(bad_path.join("keep")).unwrap();
+
+        let mut store = HistoryStore::load(bad_path.clone());
+        let mut o = TaskOutcome::default();
+        o.path = PathBuf::from("D:/demo/item.zip");
+        o.status = Some(TaskStatus::Success);
+        store.append_from_outcome(&o, "main");
+        store.dirty = false;
+        let id = store.list()[0].id.clone();
+
+        // Failed remove_and_save must keep memory intact and preserve prior dirty flag.
+        assert!(store.remove_and_save(&id).is_err());
+        assert_eq!(store.count(), 1);
+        assert_eq!(store.list()[0].id, id);
+        assert!(!store.dirty);
+
+        // Missing ID is a clean Ok(false).
+        assert_eq!(store.remove_and_save("missing").unwrap(), false);
+
+        // Failed try_clear must return Err and leave records intact.
+        assert!(store.try_clear().is_err());
+        assert_eq!(store.count(), 1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -62,6 +62,12 @@ struct ProcessedFile {
     records: BTreeMap<String, ProcessedRecord>,
 }
 
+#[derive(Debug, Serialize)]
+struct ProcessedFileRef<'a> {
+    version: u32,
+    records: &'a BTreeMap<String, ProcessedRecord>,
+}
+
 impl Default for ProcessedFile {
     fn default() -> Self {
         Self {
@@ -223,9 +229,9 @@ impl ProcessedStore {
     /// Atomically persist the store. Errors are returned so callers can log them, but
     /// callers must not fail the extraction batch because of bookkeeping.
     pub fn save(&self) -> Result<(), String> {
-        let payload = ProcessedFile {
+        let payload = ProcessedFileRef {
             version: 1,
-            records: self.records.clone(),
+            records: &self.records,
         };
         let json =
             serde_json::to_vec_pretty(&payload).map_err(|e| format!("序列化处理记录失败：{e}"))?;

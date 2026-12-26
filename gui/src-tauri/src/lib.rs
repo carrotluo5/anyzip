@@ -77,6 +77,71 @@ pub(crate) struct SevenZipInfo {
     pub(crate) version: String,
 }
 
+struct PendingOpenInner {
+    ready: bool,
+    items: Vec<OpenPathsPayload>,
+}
+
+/// Atomic ready-flag + open-request queue shared by main and quick windows so
+/// `deliver_*` and `take_pending*` can never drop a payload in a TOCTOU gap.
+pub(crate) struct PendingOpenQueue {
+    inner: Mutex<PendingOpenInner>,
+}
+
+impl PendingOpenQueue {
+    pub(crate) fn new(initial: Vec<OpenPathsPayload>) -> Self {
+        Self {
+            inner: Mutex::new(PendingOpenInner {
+                ready: false,
+                items: initial,
+            }),
+        }
+    }
+
+    pub(crate) fn set_all(&self, items: Vec<OpenPathsPayload>) {
+        lock(&self.inner).items = items;
+    }
+
+    pub(crate) fn reset_and_clear(&self) {
+        let mut inner = lock(&self.inner);
+        inner.ready = false;
+        inner.items.clear();
+    }
+
+    pub(crate) fn snapshot_paths(&self) -> Vec<String> {
+        let inner = lock(&self.inner);
+        let mut paths = Vec::new();
+        for req in &inner.items {
+            for p in &req.paths {
+                if !paths.contains(p) {
+                    paths.push(p.clone());
+                }
+            }
+        }
+        paths
+    }
+
+    pub(crate) fn mark_ready_and_take(&self) -> Vec<OpenPathsPayload> {
+        let mut inner = lock(&self.inner);
+        inner.ready = true;
+        std::mem::take(&mut inner.items)
+    }
+
+    pub(crate) fn queue_unless_ready(&self, payload: OpenPathsPayload) -> Option<OpenPathsPayload> {
+        let mut inner = lock(&self.inner);
+        if inner.ready {
+            Some(payload)
+        } else {
+            inner.items.push(payload);
+            None
+        }
+    }
+
+    pub(crate) fn requeue(&self, payload: OpenPathsPayload) {
+        lock(&self.inner).items.push(payload);
+    }
+}
+
 pub struct AppState {
     /// Wall-clock anchor used only for diagnostics.
     started_at: Instant,
@@ -89,16 +154,15 @@ pub struct AppState {
     gate: Arc<PauseGate>,
     summary: Mutex<Option<Summary>>,
     pub(crate) settings: Mutex<Settings>,
-    /// Queued path open requests received before the frontend finishes mounting.
-    pending_open_requests: Mutex<Vec<OpenPathsPayload>>,
-    /// Flips to true once the frontend drains initial open requests and listens
-    /// for `EVENT_OPEN_PATHS`.
-    frontend_ready: AtomicBool,
+    /// Serializes disk saves + in-memory commits without holding `settings` across I/O.
+    pub(crate) settings_io_lock: Mutex<()>,
+    /// Queued path open requests + ready flag for the main window.
+    pending_open: PendingOpenQueue,
     /// Independent quick-extract popup state.
     pub(crate) quick: quick::QuickState,
     scan_seq: AtomicU64,
     active_scans: Mutex<HashMap<u64, CancelToken>>,
-    scan_index_cache: Mutex<SplitIndex>,
+    scan_index_cache: Mutex<Arc<SplitIndex>>,
     preview_seq: AtomicU64,
     active_previews: Mutex<HashMap<u64, CancelToken>>,
     preview_sessions: Mutex<VecDeque<(u64, Arc<PreviewSession>)>>,
@@ -143,7 +207,7 @@ impl AppState {
         quick_pending: Vec<OpenPathsPayload>,
     ) -> Self {
         let quick = quick::QuickState::new(&settings);
-        *lock(&quick.pending_open) = quick_pending;
+        quick.pending_open.set_all(quick_pending);
         let history = HistoryStore::load(HistoryStore::default_path());
         Self {
             started_at: Instant::now(),
@@ -154,12 +218,12 @@ impl AppState {
             gate: Arc::new(PauseGate::new()),
             summary: Mutex::new(None),
             settings: Mutex::new(settings),
-            pending_open_requests: Mutex::new(pending_open_requests),
-            frontend_ready: AtomicBool::new(false),
+            settings_io_lock: Mutex::new(()),
+            pending_open: PendingOpenQueue::new(pending_open_requests),
             quick,
             scan_seq: AtomicU64::new(1),
             active_scans: Mutex::new(HashMap::new()),
-            scan_index_cache: Mutex::new(SplitIndex::new()),
+            scan_index_cache: Mutex::new(Arc::new(SplitIndex::new())),
             preview_seq: AtomicU64::new(1),
             active_previews: Mutex::new(HashMap::new()),
             preview_sessions: Mutex::new(VecDeque::new()),
@@ -425,6 +489,7 @@ impl Drop for ResumeFlightGuard {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn try_acquire_resume_flight(
     state: &AppState,
     resume_id: &str,
@@ -440,6 +505,35 @@ pub(crate) fn try_acquire_resume_flight(
         set: Arc::clone(&state.in_flight_resumes),
         id: resume_id.to_string(),
     })
+}
+
+/// Atomically verify that `resume_id` still exists in `pending_resumes` and
+/// claim its single-flight execution guard under lock order
+/// `in_flight_resumes` -> `pending_resumes`.
+pub(crate) fn acquire_pending_resume_for_flight(
+    state: &AppState,
+    resume_id: &str,
+) -> Result<(NestedPending, ResumeFlightGuard), String> {
+    if resume_id.is_empty() {
+        return Err("未找到可信的中间文件记录或状态已过期，请从原始压缩包重新开始".into());
+    }
+    let mut in_flight = lock(&state.in_flight_resumes);
+    let trusted = lock(&state.pending_resumes)
+        .get(resume_id)
+        .map(|e| e.pending.clone())
+        .ok_or_else(|| {
+            "未找到可信的中间文件记录或状态已过期，请从原始压缩包重新开始".to_string()
+        })?;
+    if !in_flight.insert(resume_id.to_string()) {
+        return Err("该内层续接任务正在执行，请勿重复触发".into());
+    }
+    Ok((
+        trusted,
+        ResumeFlightGuard {
+            set: Arc::clone(&state.in_flight_resumes),
+            id: resume_id.to_string(),
+        },
+    ))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -496,7 +590,7 @@ pub(crate) fn store_pending_resume_for_owner_in_state(
     true
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn store_pending_resume_in_state(state: &AppState, pending: &NestedPending) {
     let _ = store_pending_resume_for_owner_in_state(state, pending, ResumeOwner::Main);
 }
@@ -511,22 +605,6 @@ pub(crate) fn store_pending_resume_for_owner(
     }
     if let Some(state) = app.try_state::<AppState>() {
         return store_pending_resume_for_owner_in_state(&state, pending, owner);
-    }
-    false
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn store_pending_resume(app: &AppHandle, pending: &NestedPending) {
-    let _ = store_pending_resume_for_owner(app, pending, ResumeOwner::Main);
-}
-
-pub(crate) fn remove_pending_resume(app: &AppHandle, resume_id: &str) -> bool {
-    if resume_id.is_empty() {
-        return false;
-    }
-    if let Some(state) = app.try_state::<AppState>() {
-        let _in_flight = lock(&state.in_flight_resumes);
-        return lock(&state.pending_resumes).remove(resume_id).is_some();
     }
     false
 }
@@ -613,6 +691,7 @@ pub(crate) fn get_pending_resume(state: &AppState, resume_id: &str) -> Option<Ne
         .map(|e| e.pending.clone())
 }
 
+#[cfg(test)]
 pub(crate) fn pending_resume_count(state: &AppState) -> usize {
     let _in_flight = lock(&state.in_flight_resumes);
     lock(&state.pending_resumes).len()
@@ -857,13 +936,11 @@ fn deliver_open_paths(app: &AppHandle, payload: OpenPathsPayload) {
         payload.auto_start,
         payload.layout.as_deref().unwrap_or("-")
     ));
-    if state.frontend_ready.load(Ordering::SeqCst) {
-        if let Err(error) = app.emit(EVENT_OPEN_PATHS, &payload) {
+    if let Some(ready_payload) = state.pending_open.queue_unless_ready(payload) {
+        if let Err(error) = app.emit(EVENT_OPEN_PATHS, &ready_payload) {
             append_log_line(&format!("推送外部打开路径失败，转入待处理队列：{error}"));
-            lock(&state.pending_open_requests).push(payload);
+            state.pending_open.requeue(ready_payload);
         }
-    } else {
-        lock(&state.pending_open_requests).push(payload);
     }
 }
 
@@ -1292,23 +1369,12 @@ fn app_info(state: State<'_, AppState>) -> AppInfo {
 
 #[tauri::command]
 fn startup_paths(state: State<'_, AppState>) -> Vec<String> {
-    let requests = lock(&state.pending_open_requests);
-    let mut paths = Vec::new();
-    for req in requests.iter() {
-        for p in &req.paths {
-            if !paths.contains(p) {
-                paths.push(p.clone());
-            }
-        }
-    }
-    paths
+    state.pending_open.snapshot_paths()
 }
 
 #[tauri::command]
 fn take_pending_open_paths(state: State<'_, AppState>) -> Vec<OpenPathsPayload> {
-    state.frontend_ready.store(true, Ordering::SeqCst);
-    let mut pending = lock(&state.pending_open_requests);
-    std::mem::take(&mut *pending)
+    state.pending_open.mark_ready_and_take()
 }
 
 #[derive(Clone, Serialize)]
@@ -1373,71 +1439,99 @@ fn start_scan_paths(
     lock(&state.active_scans).insert(scan_id, cancel.clone());
     let inputs: Vec<PathBuf> = paths.into_iter().map(PathBuf::from).collect();
     let handle = app.clone();
+    let recover = app.clone();
 
-    std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name(format!("anyzip-scan-{scan_id}"))
         .spawn(move || {
             let mut last_dirs_scanned = 0usize;
-            let (all, index, cancelled) = scan_inputs_streaming(
-                &inputs,
-                recursive,
-                exclude.as_deref(),
-                256,
-                &cancel,
-                |chunk, total_found, dirs_scanned| {
-                    last_dirs_scanned = dirs_scanned;
-                    let entries = chunk
-                        .iter()
-                        .map(|e| ScannedEntryDto {
-                            path: display_path(&e.path),
-                            size: e.size,
-                            split: e.split.clone(),
-                        })
-                        .collect();
-                    let _ = handle.emit(
-                        EVENT_SCAN,
-                        &ScanBatchPayload {
-                            scan_id,
-                            source: source.clone(),
-                            auto_start,
-                            layout: layout.clone(),
-                            entries,
-                            total_found,
-                            dirs_scanned,
-                            done: false,
-                            cancelled: false,
-                        },
-                    );
-                },
-            );
-            if !cancelled && !index.is_empty() {
-                if let Some(st) = handle.try_state::<AppState>() {
-                    let mut cache = lock(&st.scan_index_cache);
-                    if cache.scanned_dir_count() > 512 {
-                        *cache = SplitIndex::new();
+            let source_for_done = source.clone();
+            let layout_for_done = layout.clone();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let (all, index, cancelled) = scan_inputs_streaming(
+                    &inputs,
+                    recursive,
+                    exclude.as_deref(),
+                    256,
+                    &cancel,
+                    |chunk, total_found, dirs_scanned| {
+                        last_dirs_scanned = dirs_scanned;
+                        let entries = chunk
+                            .iter()
+                            .map(|e| ScannedEntryDto {
+                                path: display_path(&e.path),
+                                size: e.size,
+                                split: e.split.clone(),
+                            })
+                            .collect();
+                        let _ = handle.emit(
+                            EVENT_SCAN,
+                            &ScanBatchPayload {
+                                scan_id,
+                                source: source.clone(),
+                                auto_start,
+                                layout: layout.clone(),
+                                entries,
+                                total_found,
+                                dirs_scanned,
+                                done: false,
+                                cancelled: false,
+                            },
+                        );
+                    },
+                );
+                if !cancelled && !index.is_empty() {
+                    if let Some(st) = handle.try_state::<AppState>() {
+                        let mut slot = lock(&st.scan_index_cache);
+                        if slot.is_empty()
+                            || slot.scanned_dir_count() + index.scanned_dir_count() > 512
+                        {
+                            *slot = Arc::new(index);
+                        } else {
+                            Arc::make_mut(&mut *slot).merge_from(&index);
+                        }
                     }
-                    cache.merge_from(&index);
                 }
+                let _ = handle.emit(
+                    EVENT_SCAN,
+                    &ScanBatchPayload {
+                        scan_id,
+                        source,
+                        auto_start,
+                        layout,
+                        entries: Vec::new(),
+                        total_found: all.len(),
+                        dirs_scanned: last_dirs_scanned,
+                        done: true,
+                        cancelled,
+                    },
+                );
+            }));
+            if outcome.is_err() {
+                append_log_urgent(&format!("扫描线程 panic：scan_id={scan_id}"));
+                let _ = recover.emit(
+                    EVENT_SCAN,
+                    &ScanBatchPayload {
+                        scan_id,
+                        source: source_for_done,
+                        auto_start,
+                        layout: layout_for_done,
+                        entries: Vec::new(),
+                        total_found: 0,
+                        dirs_scanned: 0,
+                        done: true,
+                        cancelled: true,
+                    },
+                );
             }
-            let _ = handle.emit(
-                EVENT_SCAN,
-                &ScanBatchPayload {
-                    scan_id,
-                    source,
-                    auto_start,
-                    layout,
-                    entries: Vec::new(),
-                    total_found: all.len(),
-                    dirs_scanned: last_dirs_scanned,
-                    done: true,
-                    cancelled,
-                },
-            );
-            if let Some(st) = handle.try_state::<AppState>() {
+            if let Some(st) = recover.try_state::<AppState>() {
                 lock(&st.active_scans).remove(&scan_id);
             }
-        })
-        .map_err(|e| format!("无法启动扫描线程：{e}"))?;
+        });
+    if let Err(e) = spawn_res {
+        lock(&state.active_scans).remove(&scan_id);
+        return Err(format!("无法启动扫描线程：{e}"));
+    }
 
     Ok(scan_id)
 }
@@ -1454,26 +1548,14 @@ fn cancel_scan(state: State<'_, AppState>, scan_id: Option<u64>) -> Result<(), S
             tok.cancel();
         }
         drop(scans);
-        *lock(&state.scan_index_cache) = SplitIndex::new();
+        *lock(&state.scan_index_cache) = Arc::new(SplitIndex::new());
     }
     Ok(())
 }
 
 #[tauri::command]
 async fn inspect_file(state: State<'_, AppState>, path: String) -> Result<Detection, String> {
-    let exe = {
-        let current = lock(&state.sevenzip).clone();
-        match current {
-            Some(info) => info.exe,
-            None => {
-                let info = locate_sevenzip()?;
-                let exe = info.exe.clone();
-                *lock(&state.sevenzip) = Some(info);
-                exe
-            }
-        }
-    };
-    let sz = SevenZip::new(exe);
+    let sz = SevenZip::new(ensure_sevenzip(&state)?.exe);
     let cancel = CancelToken::new();
     unpack::detect(&sz, std::path::Path::new(&path), &cancel)
         .await
@@ -1507,13 +1589,17 @@ fn start_batch(
 
     // Persist the settings the frontend sent with this run. Best effort: a
     // read-only config dir must not make the batch impossible to start.
+    // Serialize writes via `settings_io_lock` without holding `settings` across disk I/O.
+    let mut sanitized_settings = req.settings.clone();
+    sanitized_settings.sanitize();
     {
-        let mut settings = lock(&state.settings);
-        *settings = req.settings.clone();
-        if let Err(error) = settings.save() {
+        let _io = lock(&state.settings_io_lock);
+        if let Err(error) = sanitized_settings.save() {
             eprintln!("[anyzip-gui] 启动前保存设置失败：{error}");
             append_log_line(&format!("启动前保存设置失败：{error}"));
         }
+        state.quick.sync_from_settings(&sanitized_settings);
+        *lock(&state.settings) = sanitized_settings.clone();
     }
 
     let sevenzip = ensure_sevenzip(&state)?;
@@ -1532,18 +1618,18 @@ fn start_batch(
         passwords.len()
     ));
 
-    let output_root = req.settings.output_root.clone();
-    let recursive = req.settings.recursive;
+    let output_root = sanitized_settings.output_root.clone();
+    let recursive = sanitized_settings.recursive;
     let inputs: Vec<PathBuf> = req.files.iter().map(PathBuf::from).collect();
     let cached_index = {
         let cache = lock(&state.scan_index_cache);
-        (!cache.is_empty()).then(|| cache.clone())
+        (!cache.is_empty()).then(|| Arc::clone(&*cache))
     };
-    let req_settings_json =
-        serde_json::to_string(&req.settings).unwrap_or_else(|error| format!("序列化失败：{error}"));
+    let req_settings_json = serde_json::to_string(&sanitized_settings)
+        .unwrap_or_else(|error| format!("序列化失败：{error}"));
     let initial_input_count = inputs.len();
 
-    let cfg = req.settings.to_run_config(passwords, None);
+    let cfg = sanitized_settings.to_run_config(passwords, None);
     let cancel = CancelToken::new();
     let gate = state.gate.clone();
     let batch_id = allocate_batch_id(&state, ConflictWindow::Main);
@@ -1583,7 +1669,7 @@ fn start_batch(
                     recursive,
                     output_root.as_deref(),
                     usize::MAX,
-                    cached_index.as_ref(),
+                    cached_index.as_deref(),
                     &cancel,
                     |_, _, _| {},
                 );
@@ -1594,7 +1680,7 @@ fn start_batch(
                     let st = handle.state::<AppState>();
                     st.running.store(false, Ordering::SeqCst);
                     st.paused.store(false, Ordering::SeqCst);
-                    *lock(&st.scan_index_cache) = SplitIndex::new();
+                    *lock(&st.scan_index_cache) = Arc::new(SplitIndex::new());
                     cancel_pending_conflicts_for_batch(&handle, &st, ConflictWindow::Main, batch_id);
                     let mut cancelled_summary = Summary::default();
                     cancelled_summary.total = total.max(1);
@@ -1610,7 +1696,7 @@ fn start_batch(
                     let st = handle.state::<AppState>();
                     st.running.store(false, Ordering::SeqCst);
                     st.paused.store(false, Ordering::SeqCst);
-                    *lock(&st.scan_index_cache) = SplitIndex::new();
+                    *lock(&st.scan_index_cache) = Arc::new(SplitIndex::new());
                     cancel_pending_conflicts_for_batch(&handle, &st, ConflictWindow::Main, batch_id);
                     let empty_summary = Summary::default();
                     *lock(&st.summary) = Some(empty_summary.clone());
@@ -1655,7 +1741,7 @@ fn start_batch(
                 let state = recover.state::<AppState>();
                 state.running.store(false, Ordering::SeqCst);
                 state.paused.store(false, Ordering::SeqCst);
-                *lock(&state.scan_index_cache) = SplitIndex::new();
+                *lock(&state.scan_index_cache) = Arc::new(SplitIndex::new());
                 cancel_pending_conflicts_for_batch(
                     &recover,
                     &state,
@@ -1735,10 +1821,10 @@ fn run_batch_thread(
     let state = handle.state::<AppState>();
     state.running.store(false, Ordering::SeqCst);
     state.paused.store(false, Ordering::SeqCst);
-    *lock(&state.scan_index_cache) = SplitIndex::new();
+    *lock(&state.scan_index_cache) = Arc::new(SplitIndex::new());
     cancel_pending_conflicts_for_batch(&handle, &state, ConflictWindow::Main, batch_id);
     *lock(&state.summary) = Some(summary.clone());
-    let finished_list = lock(&captured_outcomes).clone();
+    let finished_list = std::mem::take(&mut *lock(&captured_outcomes));
     record_history_outcomes(&handle, &finished_list, "main");
     append_log_urgent(&format!(
         "批次结束：total={} success={} partial_success={} skipped={} needs_password={} failed={} cancelled={} bytes={} elapsed_ms={}",
@@ -1752,11 +1838,6 @@ fn run_batch_thread(
         summary.bytes,
         summary.elapsed_ms
     ));
-    let settings = lock(&state.settings).clone();
-    if let Err(error) = settings.save() {
-        eprintln!("[anyzip-gui] 批量结束后保存设置失败：{error}");
-        append_log_line(&format!("批量结束后保存设置失败：{error}"));
-    }
     logger::flush();
     let _ = handle.emit(EVENT_DONE, &summary);
 }
@@ -1858,71 +1939,118 @@ fn start_preview(
     let target_path = PathBuf::from(trimmed);
     let sz_exe = sevenzip.exe.clone();
     let handle = app.clone();
+    let recover = app.clone();
 
-    std::thread::Builder::new()
+    let spawn_res = std::thread::Builder::new()
         .name(format!("anyzip-preview-{preview_id}"))
         .spawn(move || {
-            let sz = SevenZip::new(sz_exe);
-            let prog_handle = handle.clone();
-            let res = tauri::async_runtime::block_on(build_preview_session(
-                preview_id,
-                &sz,
-                &target_path,
-                &passwords,
-                eff_layout,
-                eff_root.as_deref(),
-                min_free_ratio,
-                strip_junk,
-                &cancel,
-                |scanned, total_bytes| {
-                    let _ = prog_handle.emit(
-                        EVENT_PREVIEW_PROGRESS,
-                        &PreviewProgressPayload {
-                            preview_id,
-                            scanned,
-                            total_bytes,
-                        },
-                    );
-                },
-            ));
-            if let Some(st) = handle.try_state::<AppState>() {
-                lock(&st.active_previews).remove(&preview_id);
-            }
-            match res {
-                Ok(session) => {
-                    let summary = session.summary.clone();
-                    if let Some(st) = handle.try_state::<AppState>() {
-                        let mut sessions = lock(&st.preview_sessions);
-                        sessions.push_back((preview_id, Arc::new(session)));
-                        while sessions.len() > 4 {
-                            sessions.pop_front();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let sz = SevenZip::new(sz_exe);
+                let prog_handle = handle.clone();
+                let res = tauri::async_runtime::block_on(build_preview_session(
+                    preview_id,
+                    &sz,
+                    &target_path,
+                    &passwords,
+                    eff_layout,
+                    eff_root.as_deref(),
+                    min_free_ratio,
+                    strip_junk,
+                    &cancel,
+                    |scanned, total_bytes| {
+                        let _ = prog_handle.emit(
+                            EVENT_PREVIEW_PROGRESS,
+                            &PreviewProgressPayload {
+                                preview_id,
+                                scanned,
+                                total_bytes,
+                            },
+                        );
+                    },
+                ));
+                match res {
+                    Ok(session) => {
+                        let summary = session.summary.clone();
+                        // Remove from `active_previews` and commit into `preview_sessions`
+                        // atomically under lock order `active_previews` -> `preview_sessions`
+                        // so a concurrent `close_preview` can never leave a ghost session.
+                        let committed = if let Some(st) = handle.try_state::<AppState>() {
+                            let mut active = lock(&st.active_previews);
+                            let still_active =
+                                active.remove(&preview_id).is_some() && !cancel.is_cancelled();
+                            if still_active {
+                                let mut sessions = lock(&st.preview_sessions);
+                                sessions.push_back((preview_id, Arc::new(session)));
+                                while sessions.len() > 4 {
+                                    sessions.pop_front();
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if committed {
+                            let _ = handle.emit(EVENT_PREVIEW_READY, &summary);
+                        } else {
+                            let _ = handle.emit(
+                                EVENT_PREVIEW_ERROR,
+                                &PreviewErrorPayload {
+                                    preview_id,
+                                    message: "已取消预览".into(),
+                                    cancelled: true,
+                                },
+                            );
                         }
                     }
-                    let _ = handle.emit(EVENT_PREVIEW_READY, &summary);
+                    Err(unpack::UpError::Cancelled) => {
+                        if let Some(st) = handle.try_state::<AppState>() {
+                            lock(&st.active_previews).remove(&preview_id);
+                        }
+                        let _ = handle.emit(
+                            EVENT_PREVIEW_ERROR,
+                            &PreviewErrorPayload {
+                                preview_id,
+                                message: "已取消预览".into(),
+                                cancelled: true,
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        if let Some(st) = handle.try_state::<AppState>() {
+                            lock(&st.active_previews).remove(&preview_id);
+                        }
+                        let _ = handle.emit(
+                            EVENT_PREVIEW_ERROR,
+                            &PreviewErrorPayload {
+                                preview_id,
+                                message: err.to_string(),
+                                cancelled: false,
+                            },
+                        );
+                    }
                 }
-                Err(unpack::UpError::Cancelled) => {
-                    let _ = handle.emit(
-                        EVENT_PREVIEW_ERROR,
-                        &PreviewErrorPayload {
-                            preview_id,
-                            message: "已取消预览".into(),
-                            cancelled: true,
-                        },
-                    );
+            }));
+            if result.is_err() {
+                append_log_urgent(&format!("预览线程 panic：preview_id={preview_id}"));
+                if let Some(st) = recover.try_state::<AppState>() {
+                    lock(&st.active_previews).remove(&preview_id);
                 }
-                Err(err) => {
-                    let _ = handle.emit(
-                        EVENT_PREVIEW_ERROR,
-                        &PreviewErrorPayload {
-                            preview_id,
-                            message: err.to_string(),
-                            cancelled: false,
-                        },
-                    );
-                }
+                let _ = recover.emit(
+                    EVENT_PREVIEW_ERROR,
+                    &PreviewErrorPayload {
+                        preview_id,
+                        message: "预览线程发生内部异常".into(),
+                        cancelled: false,
+                    },
+                );
             }
-        })
-        .map_err(|e| format!("无法启动预览线程：{e}"))?;
+        });
+    if let Err(e) = spawn_res {
+        lock(&state.active_previews).remove(&preview_id);
+        return Err(format!("无法启动预览线程：{e}"));
+    }
 
     Ok(preview_id)
 }
@@ -2039,12 +2167,7 @@ fn resume_nested(
     state: State<'_, AppState>,
     req: ResumeNestedRequest,
 ) -> Result<(), String> {
-    let Some(trusted) = get_pending_resume(&state, &req.resume_id) else {
-        return Err("未找到可信的中间文件记录或状态已过期，请从原始压缩包重新开始".into());
-    };
-    let Some(flight_guard) = try_acquire_resume_flight(&state, &req.resume_id) else {
-        return Err("该内层续接任务正在执行，请勿重复触发".into());
-    };
+    let (trusted, flight_guard) = acquire_pending_resume_for_flight(&state, &req.resume_id)?;
     if state
         .running
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -2158,14 +2281,7 @@ fn remove_history_item(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<bool, String> {
-    let removed = {
-        let mut hist = lock(&state.history);
-        let ok = hist.remove(&id);
-        if ok {
-            hist.save_if_dirty()?;
-        }
-        ok
-    };
+    let removed = lock(&state.history).remove_and_save(&id)?;
     if removed {
         let _ = app.emit(EVENT_HISTORY_UPDATED, &());
     }
@@ -2174,7 +2290,7 @@ fn remove_history_item(
 
 #[tauri::command]
 fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
-    let removed = lock(&state.history).clear();
+    let removed = lock(&state.history).try_clear()?;
     let _ = app.emit(EVENT_HISTORY_UPDATED, &());
     Ok(removed)
 }
@@ -2182,6 +2298,30 @@ fn clear_history(app: AppHandle, state: State<'_, AppState>) -> Result<usize, St
 #[tauri::command]
 fn settings_get(state: State<'_, AppState>) -> Settings {
     lock(&state.settings).clone()
+}
+
+pub(crate) fn save_settings_with<F>(
+    app: &AppHandle,
+    state: &AppState,
+    update_theme: bool,
+    mutate: F,
+) -> Result<Settings, String>
+where
+    F: FnOnce(&mut Settings),
+{
+    let _io = lock(&state.settings_io_lock);
+    let mut candidate = lock(&state.settings).clone();
+    mutate(&mut candidate);
+    candidate.sanitize();
+    candidate
+        .save()
+        .map_err(|error| format!("保存设置失败：{error}"))?;
+    if update_theme {
+        apply_window_theme(app, &candidate.theme);
+    }
+    state.quick.sync_from_settings(&candidate);
+    *lock(&state.settings) = candidate.clone();
+    Ok(candidate)
 }
 
 pub(crate) fn apply_window_theme_to(win: &tauri::WebviewWindow, theme: &unpack::settings::ThemeMode) {
@@ -2203,13 +2343,8 @@ fn apply_window_theme(app: &AppHandle, theme: &unpack::settings::ThemeMode) {
 
 #[tauri::command]
 fn settings_set(app: AppHandle, state: State<'_, AppState>, settings: Settings) -> Result<(), String> {
-    settings
-        .save()
-        .map_err(|error| format!("保存设置失败：{error}"))?;
-    apply_window_theme(&app, &settings.theme);
-    state.quick.sync_from_settings(&settings);
-    *lock(&state.settings) = settings.clone();
-    let _ = app.emit(quick::EVENT_SETTINGS_CHANGED, &settings);
+    let saved = save_settings_with(&app, &state, true, move |slot| *slot = settings)?;
+    let _ = app.emit(quick::EVENT_SETTINGS_CHANGED, &saved);
     Ok(())
 }
 
@@ -2288,7 +2423,8 @@ fn diagnostics(state: State<'_, AppState>) -> Diagnostics {
     let password_count = core_load_passwords()
         .map(|passwords| passwords.len())
         .unwrap_or(0);
-    let settings_json = match serde_json::to_string_pretty(&*lock(&state.settings)) {
+    let settings_snapshot = lock(&state.settings).clone();
+    let settings_json = match serde_json::to_string_pretty(&settings_snapshot) {
         Ok(json) => json,
         Err(error) => format!("序列化设置失败：{error}"),
     };
@@ -2625,7 +2761,10 @@ pub(crate) fn reveal_path_impl(path: &str) -> Result<(), String> {
 
 /// Remove leftover staging folders (`.anyzip-tmp-*` / `.upzip-tmp-*`) under the given roots.
 #[tauri::command]
-fn cleanup_staging(roots: Vec<String>) -> Result<usize, String> {
+fn cleanup_staging(state: State<'_, AppState>, roots: Vec<String>) -> Result<usize, String> {
+    if state.running.load(Ordering::SeqCst) || state.quick.running.load(Ordering::SeqCst) {
+        return Err("已有任务正在运行，无法清理临时目录".into());
+    }
     // Empty list = "clean whatever the app may have left behind": the system
     // temp dir. The frontend normally passes the configured output root.
     let roots = if roots.is_empty() {
@@ -2650,13 +2789,17 @@ fn cleanup_staging(roots: Vec<String>) -> Result<usize, String> {
                 continue;
             }
             let path = entry.path();
-            let ok = if path.is_dir() {
-                std::fs::remove_dir_all(&path).is_ok()
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
             } else {
-                std::fs::remove_file(&path).is_ok()
+                std::fs::remove_file(&path)
             };
-            if ok {
-                removed += 1;
+            match res {
+                Ok(()) => removed += 1,
+                Err(error) => append_log_line(&format!(
+                    "清理临时目录项失败：{}（{error}）",
+                    display_path(&path)
+                )),
             }
         }
     }
@@ -2695,7 +2838,7 @@ fn count_processed_records(value: &serde_json::Value) -> usize {
 /// it held. Returns 0 when the file does not exist.
 #[tauri::command]
 fn forget_processed(state: State<'_, AppState>) -> Result<usize, String> {
-    if state.running.load(Ordering::SeqCst) {
+    if state.running.load(Ordering::SeqCst) || state.quick.running.load(Ordering::SeqCst) {
         return Err("已有任务正在运行，无法清除处理记录".into());
     }
     let dir = config_dir().map_err(|error| error.to_string())?;
@@ -3388,5 +3531,77 @@ mod tests {
         assert!(get_pending_resume(&state, "quick-6").is_some());
         assert!(get_pending_resume(&state, "main-1").is_some());
         assert!(get_pending_resume(&state, "main-2").is_some());
+    }
+
+    #[test]
+    fn pending_open_queue_is_atomic_across_ready_transition() {
+        let q = PendingOpenQueue::new(Vec::new());
+        let mk = |p: &str| OpenPathsPayload {
+            paths: vec![p.to_string()],
+            auto_start: false,
+            layout: None,
+            source: "test".to_string(),
+            mode: OpenMode::DoubleClick,
+        };
+        assert!(q.queue_unless_ready(mk("a.zip")).is_none());
+        assert_eq!(q.snapshot_paths(), vec!["a.zip"]);
+        let drained = q.mark_ready_and_take();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].paths, vec!["a.zip"]);
+
+        // Once ready, payloads are returned for immediate emit rather than stranded.
+        let immediate = q.queue_unless_ready(mk("b.zip")).expect("emit immediately");
+        assert_eq!(immediate.paths, vec!["b.zip"]);
+
+        // Requeue on emit failure preserves the payload, and reset clears cleanly.
+        q.requeue(immediate);
+        assert_eq!(q.snapshot_paths(), vec!["b.zip"]);
+        q.reset_and_clear();
+        assert!(q.snapshot_paths().is_empty());
+        assert!(q.queue_unless_ready(mk("c.zip")).is_none());
+    }
+
+    #[test]
+    fn acquire_pending_resume_for_flight_is_atomic_and_rejects_released_or_duplicate() {
+        let state = AppState::new(None, Settings::default(), Vec::new(), Vec::new());
+        let pending = NestedPending {
+            resume_id: "atomic-1".into(),
+            origin_path: PathBuf::from(r"C:\tmp\a.zip"),
+            depth: 2,
+            consumed_depth: 1,
+            max_depth: 2,
+            layout: LayoutPolicy::Smart,
+            conflict: unpack::ConflictPolicy::Rename,
+            output_root: None,
+            inner_paths: Vec::new(),
+            retained_files: Vec::new(),
+            is_split: false,
+            expected_first_name: None,
+            resume_entry: PathBuf::from(r"C:\tmp\a\inner.zip"),
+            dest_dir: PathBuf::from(r"C:\tmp\a"),
+            reason: "needs_password".into(),
+            cause: "needs_password".into(),
+            missing_hint: None,
+        };
+
+        assert!(acquire_pending_resume_for_flight(&state, "").is_err());
+        assert!(acquire_pending_resume_for_flight(&state, "atomic-1").is_err());
+
+        store_pending_resume_in_state(&state, &pending);
+        let (trusted, guard) =
+            acquire_pending_resume_for_flight(&state, "atomic-1").expect("acquire");
+        assert_eq!(trusted.resume_id, "atomic-1");
+        assert!(acquire_pending_resume_for_flight(&state, "atomic-1").is_err());
+        // Cannot be released while in flight.
+        assert_eq!(
+            release_pending_resumes_in_state(&state, &["atomic-1".into()]),
+            0
+        );
+        drop(guard);
+        assert_eq!(
+            release_pending_resumes_in_state(&state, &["atomic-1".into()]),
+            1
+        );
+        assert!(acquire_pending_resume_for_flight(&state, "atomic-1").is_err());
     }
 }

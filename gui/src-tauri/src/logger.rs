@@ -63,8 +63,11 @@ struct WriterState {
     writer: Option<BufWriter<File>>,
     written_bytes: u64,
     buffered_bytes: usize,
+    rotate_backoff_until: u64,
     disk_unhealthy: Arc<AtomicBool>,
 }
+
+const ROTATE_RETRY_BYTES: u64 = 64 * 1024;
 
 impl WriterState {
     fn new(
@@ -82,6 +85,7 @@ impl WriterState {
             writer: None,
             written_bytes: 0,
             buffered_bytes: 0,
+            rotate_backoff_until: 0,
             disk_unhealthy,
         }
     }
@@ -94,6 +98,12 @@ impl WriterState {
         self.dir.join(&self.rotated_name)
     }
 
+    fn needs_rotation(&self) -> bool {
+        self.max_bytes > 0
+            && self.written_bytes >= self.max_bytes
+            && self.written_bytes >= self.rotate_backoff_until
+    }
+
     fn ensure_open(&mut self) -> std::io::Result<()> {
         if self.writer.is_some() {
             return Ok(());
@@ -103,26 +113,46 @@ impl WriterState {
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         self.written_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
         self.buffered_bytes = 0;
+        if self.max_bytes == 0 || self.written_bytes < self.max_bytes {
+            self.rotate_backoff_until = 0;
+        }
         self.writer = Some(BufWriter::with_capacity(WRITER_BUF_BYTES, file));
         self.disk_unhealthy.store(false, Ordering::Release);
         Ok(())
     }
 
-    fn rotate(&mut self) {
+    fn rotate(&mut self) -> bool {
         self.flush();
         self.writer = None;
         let path = self.log_path();
         let rotated = self.rotated_path();
         let _ = fs::remove_file(&rotated);
-        if let Err(err) = fs::rename(&path, &rotated) {
-            eprintln!("[anyzip-gui] 日志轮转失败：{err}");
+        match fs::rename(&path, &rotated) {
+            Ok(()) => {
+                self.written_bytes = 0;
+                self.buffered_bytes = 0;
+                self.rotate_backoff_until = 0;
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.written_bytes = 0;
+                self.buffered_bytes = 0;
+                self.rotate_backoff_until = 0;
+                true
+            }
+            Err(err) => {
+                // Keep written_bytes accurate and back off so a locked .1 file
+                // never spins in a per-line rotate/reopen loop or drops records.
+                self.rotate_backoff_until = self.written_bytes.saturating_add(ROTATE_RETRY_BYTES);
+                self.disk_unhealthy.store(true, Ordering::Release);
+                eprintln!("[anyzip-gui] 日志轮转失败：{err}");
+                false
+            }
         }
-        self.written_bytes = 0;
-        self.buffered_bytes = 0;
     }
 
     fn write_line(&mut self, text: &str) {
-        if self.writer.is_some() && self.written_bytes > self.max_bytes {
+        if self.writer.is_some() && self.needs_rotation() {
             self.rotate();
         }
         if let Err(err) = self.ensure_open() {
@@ -130,8 +160,7 @@ impl WriterState {
             eprintln!("[anyzip-gui] 打开日志文件失败：{err}");
             return;
         }
-        if self.written_bytes > self.max_bytes {
-            self.rotate();
+        if self.needs_rotation() && self.rotate() {
             if let Err(err) = self.ensure_open() {
                 self.disk_unhealthy.store(true, Ordering::Release);
                 eprintln!("[anyzip-gui] 轮转后重开日志文件失败：{err}");
@@ -578,5 +607,31 @@ mod tests {
         logger.shutdown();
         assert!(started.elapsed() < Duration::from_secs(5), "logger blocked on bad disk");
         let _ = fs::remove_file(&dir);
+    }
+
+    #[test]
+    fn rotation_failure_backs_off_without_dropping_lines() {
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-logger-rotfail-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(dir.join("app.log.1").join("blocker")).unwrap();
+        let logger = AsyncFileLogger::new(dir.clone(), "app.log", 64);
+        for i in 0..20 {
+            logger.log_terminal(&format!("retained-entry-{i:02} payload=0123456789"));
+        }
+        logger.flush();
+        logger.shutdown();
+        let text = fs::read_to_string(dir.join("app.log")).unwrap();
+        for i in 0..20 {
+            assert!(
+                text.contains(&format!("retained-entry-{i:02}")),
+                "missing entry {i}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

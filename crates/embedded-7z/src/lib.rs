@@ -87,9 +87,7 @@ fn cache_dir() -> Result<PathBuf, Embedded7zError> {
 
 #[cfg(windows)]
 mod imp {
-    use super::{
-        cache_dir, Embedded7zError, CACHE_REV, DLL_FILE, EXE_FILE, SEVEN_ZIP_VERSION,
-    };
+    use super::{cache_dir, Embedded7zError, DLL_FILE, EXE_FILE};
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};

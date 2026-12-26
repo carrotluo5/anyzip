@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -269,6 +270,16 @@ fn url_host_and_path(url: &str) -> Option<(&str, &str)> {
     }
 }
 
+fn has_repo_prefix(path: &str, repo: &str) -> bool {
+    if path.eq_ignore_ascii_case(repo) {
+        return true;
+    }
+    let Some(prefix) = path.get(..repo.len()) else {
+        return false;
+    };
+    prefix.eq_ignore_ascii_case(repo) && path.as_bytes().get(repo.len()) == Some(&b'/')
+}
+
 /// Only allow HTTPS requests to our GitHub repo or GitHub's release asset CDN
 /// (or an explicit `ANYZIP_UPDATE_MANIFEST_URL` / `UPZIP_UPDATE_MANIFEST_URL` origin when configured).
 pub fn is_allowed_github_url(url: &str, repo: &str, extra_manifest_url: Option<&str>) -> bool {
@@ -276,8 +287,7 @@ pub fn is_allowed_github_url(url: &str, repo: &str, extra_manifest_url: Option<&
         return false;
     };
     if host.eq_ignore_ascii_case("github.com") {
-        let prefix = format!("{repo}/");
-        return path.starts_with(&prefix) || path.eq_ignore_ascii_case(repo);
+        return has_repo_prefix(path, repo);
     }
     if host.eq_ignore_ascii_case("objects.githubusercontent.com")
         || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
@@ -302,8 +312,13 @@ fn is_allowed_release_page_url(url: &str, repo: &str) -> bool {
     if !host.eq_ignore_ascii_case("github.com") {
         return false;
     }
-    let prefix = format!("{repo}/");
-    path.starts_with(&prefix) || path.eq_ignore_ascii_case(repo)
+    has_repo_prefix(path, repo)
+}
+
+fn unique_part_path(dir: &std::path::Path, safe_name: &str) -> PathBuf {
+    static PART_SEQ: AtomicU64 = AtomicU64::new(1);
+    let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{safe_name}.{}.{seq}.part", std::process::id()))
 }
 
 fn sanitize_asset_name(name: &str) -> Result<String, String> {
@@ -561,8 +576,7 @@ pub async fn download_update(
     let dir = updates_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("创建更新目录失败：{error}"))?;
     let final_path = dir.join(&safe_name);
-    let part_path = dir.join(format!("{safe_name}.part"));
-    let _ = fs::remove_file(&part_path);
+    let part_path = unique_part_path(&dir, &safe_name);
 
     let client = http_client(Duration::from_secs(600))?;
     let mut resp = client
@@ -624,6 +638,15 @@ pub async fn download_update(
         }
     };
 
+    if let Some(expected_len) = total {
+        if size != expected_len {
+            let _ = fs::remove_file(&part_path);
+            return Err(format!(
+                "更新包下载不完整（预期 {expected_len} 字节，实际 {size} 字节）"
+            ));
+        }
+    }
+
     let expected_norm = expected_sha256
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -641,9 +664,6 @@ pub async fn download_update(
         false
     };
 
-    if final_path.exists() {
-        let _ = fs::remove_file(&final_path);
-    }
     fs::rename(&part_path, &final_path).map_err(|error| {
         let _ = fs::remove_file(&part_path);
         format!("保存更新包失败：{error}")
@@ -801,20 +821,40 @@ pub async fn apply_update(app: AppHandle, package_path: String) -> Result<ApplyU
             .to_path_buf();
 
         let staging_dir = updates_dir().join(format!("staging-{}", std::process::id()));
-        extract_zip_for_update(&pkg, &staging_dir)?;
-
-        let staged_gui = find_staged_exe(&staging_dir, "Anyzip.exe")
-            .or_else(|| find_staged_exe(&staging_dir, "anyzip.exe"))
-            .or_else(|| find_staged_exe(&staging_dir, "Upzip.exe"))
-            .or_else(|| find_staged_exe(&staging_dir, "upzip.exe"))
-            .ok_or_else(|| "更新包中未找到 Anyzip.exe".to_string())?;
-        verify_pe_magic(&staged_gui)?;
-
-        let staged_cli = find_staged_exe(&staging_dir, "anyzip-cli.exe")
-            .or_else(|| find_staged_exe(&staging_dir, "upzip-cli.exe"));
-        if let Some(ref cli) = staged_cli {
-            verify_pe_magic(cli)?;
+        struct StagingCleanup(Option<PathBuf>);
+        impl Drop for StagingCleanup {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
         }
+        let pkg_for_extract = pkg.clone();
+        let staging_for_extract = staging_dir.clone();
+        let (staged_gui, staged_cli) = tokio::task::spawn_blocking(move || {
+            let _cleanup = StagingCleanup(Some(staging_for_extract.clone()));
+            extract_zip_for_update(&pkg_for_extract, &staging_for_extract)?;
+
+            let staged_gui = find_staged_exe(&staging_for_extract, "Anyzip.exe")
+                .or_else(|| find_staged_exe(&staging_for_extract, "anyzip.exe"))
+                .or_else(|| find_staged_exe(&staging_for_extract, "Upzip.exe"))
+                .or_else(|| find_staged_exe(&staging_for_extract, "upzip.exe"))
+                .ok_or_else(|| "更新包中未找到 Anyzip.exe".to_string())?;
+            verify_pe_magic(&staged_gui)?;
+
+            let staged_cli = find_staged_exe(&staging_for_extract, "anyzip-cli.exe")
+                .or_else(|| find_staged_exe(&staging_for_extract, "upzip-cli.exe"));
+            if let Some(ref cli) = staged_cli {
+                verify_pe_magic(cli)?;
+            }
+            // Disarm cleanup so the spawned updater script can copy staged binaries.
+            let mut disarm = _cleanup;
+            disarm.0 = None;
+            Ok::<(PathBuf, Option<PathBuf>), String>((staged_gui, staged_cli))
+        })
+        .await
+        .map_err(|e| format!("解压更新任务异常：{e}"))??;
+        let mut post_extract_cleanup = StagingCleanup(Some(staging_dir.clone()));
 
         let target_cli = target_dir.join("anyzip-cli.exe");
         let pid = std::process::id();
@@ -878,6 +918,8 @@ pub async fn apply_update(app: AppHandle, package_path: String) -> Result<ApplyU
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("启动更新程序失败：{e}"))?;
+        // PowerShell updater now owns cleanup of staging_dir.
+        post_extract_cleanup.0 = None;
 
         crate::append_log_line(&format!(
             "已触发自动更新并准备重启：{}",
@@ -1099,5 +1141,25 @@ mod tests {
             DEFAULT_REPO,
             None
         ));
+        assert!(is_allowed_github_url(
+            "https://github.com/CarrotLuo5/Anyzip/releases/download/v0.7.1/Anyzip.zip",
+            DEFAULT_REPO,
+            None
+        ));
+        assert!(!is_allowed_github_url(
+            "https://github.com/carrotluo5/anyzip-evil/releases/download/v1/foo.zip",
+            DEFAULT_REPO,
+            None
+        ));
+    }
+
+    #[test]
+    fn unique_part_path_isolates_concurrent_downloads() {
+        let dir = PathBuf::from("updates");
+        let a = unique_part_path(&dir, "Anyzip.zip");
+        let b = unique_part_path(&dir, "Anyzip.zip");
+        assert_ne!(a, b);
+        assert!(a.to_string_lossy().ends_with(".part"));
+        assert!(b.to_string_lossy().ends_with(".part"));
     }
 }

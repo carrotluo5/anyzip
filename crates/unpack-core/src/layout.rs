@@ -15,7 +15,7 @@ use crate::types::{ConflictPolicy, LayoutPolicy};
 use crate::util::{
     copy_file_with_identity, count_tree, inspect_file_identity, move_file_with_identity,
     move_path, normalize_path_key, path_exists_no_follow, remove_path,
-    replace_file_safely, replace_file_safely_with_identity, sanitize_component, FileIdentity,
+    replace_file_safely_with_identity, sanitize_component, FileIdentity,
 };
 
 /// Earliest plausible file mtime (1980-01-01T00:00:00Z in ms). Older values
@@ -1048,6 +1048,7 @@ fn move_dir_accum(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::replace_file_safely;
 
     #[test]
     fn stem_is_sanitized() {

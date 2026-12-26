@@ -490,8 +490,12 @@ mod win {
     }
 
     pub fn uninstall_integration_from_cli() -> Result<(), String> {
-        let _ = set_context_menu(false);
-        let _ = set_file_associations(false);
+        if let Err(err) = set_context_menu(false) {
+            eprintln!("[anyzip-gui] 卸载右键菜单失败：{err}");
+        }
+        if let Err(err) = set_file_associations(false) {
+            eprintln!("[anyzip-gui] 卸载文件关联失败：{err}");
+        }
         let root = hkcu();
         delete_subkey_if_exists(&root, APP_REG_PATH)?;
         notify_shell();
@@ -520,10 +524,13 @@ mod win {
         let file_assoc_enabled = assoc_cmd.is_some();
 
         let registered_exe = ctx_exe.clone().or_else(|| assoc_exe.clone());
+        let current_norm = crate::normalize_windows_shell_path(&current_exe);
         let needs_path_refresh = [ctx_exe.as_deref(), assoc_exe.as_deref()]
             .into_iter()
             .flatten()
-            .any(|path| !path.eq_ignore_ascii_case(&current_exe));
+            .any(|path| {
+                !crate::normalize_windows_shell_path(path).eq_ignore_ascii_case(&current_norm)
+            });
 
         Ok(IntegrationStatus {
             platform: "windows".to_string(),

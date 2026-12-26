@@ -32,6 +32,19 @@ pub enum ThemeMode {
     Dark,
 }
 
+pub const MIN_FREE_RATIO_DEFAULT: f64 = 1.1;
+pub const MIN_FREE_RATIO_MIN: f64 = 1.0;
+pub const MIN_FREE_RATIO_MAX: f64 = 10.0;
+
+/// Clamp user-editable free-space multiplier and guard against NaN/Infinity.
+pub fn sanitize_min_free_ratio(ratio: f64) -> f64 {
+    if ratio.is_finite() {
+        ratio.clamp(MIN_FREE_RATIO_MIN, MIN_FREE_RATIO_MAX)
+    } else {
+        MIN_FREE_RATIO_DEFAULT
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -199,6 +212,23 @@ impl Settings {
         crate::util::write_file_atomic(path, &json).map_err(|e| format!("写入设置失败：{e}"))
     }
 
+    /// Clamp user-editable fields and normalize empty output root before saving.
+    pub fn sanitize(&mut self) {
+        self.jobs = self.jobs.clamp(1, 8);
+        self.max_depth = self.max_depth.clamp(1, crate::types::MAX_NESTED_DEPTH);
+        self.min_free_ratio = sanitize_min_free_ratio(self.min_free_ratio);
+        if let Some(root) = self.output_root.as_ref() {
+            let trimmed = root.to_string_lossy();
+            let clean = trimmed.trim();
+            if clean.is_empty() {
+                self.output_root = None;
+            } else if clean.len() != trimmed.len() {
+                self.output_root = Some(PathBuf::from(clean));
+            }
+        }
+        self.settings_version = self.settings_version.max(SETTINGS_VERSION);
+    }
+
     /// Convert to the engine `RunConfig`. Clamps user-editable values so a bad
     /// `settings.json` cannot make the engine spin up 1000 workers or recurse forever.
     pub fn to_run_config(
@@ -224,7 +254,7 @@ impl Settings {
             force_documents: self.force_documents,
             allow_execute_sfx: self.allow_execute_sfx,
             passwords,
-            min_free_ratio: self.min_free_ratio,
+            min_free_ratio: sanitize_min_free_ratio(self.min_free_ratio),
             processed_path,
         }
     }
@@ -441,5 +471,33 @@ mod tests {
         assert_eq!(s.jobs, Settings::default().jobs);
         assert_eq!(s.theme, ThemeMode::System);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sanitize_clamps_ratio_jobs_depth_and_empty_output_root() {
+        assert!((sanitize_min_free_ratio(f64::NAN) - MIN_FREE_RATIO_DEFAULT).abs() < f64::EPSILON);
+        assert!(
+            (sanitize_min_free_ratio(f64::INFINITY) - MIN_FREE_RATIO_DEFAULT).abs() < f64::EPSILON
+        );
+        assert!((sanitize_min_free_ratio(0.2) - MIN_FREE_RATIO_MIN).abs() < f64::EPSILON);
+        assert!((sanitize_min_free_ratio(999.0) - MIN_FREE_RATIO_MAX).abs() < f64::EPSILON);
+
+        let mut s = Settings::default();
+        s.jobs = 0;
+        s.max_depth = 999;
+        s.min_free_ratio = f64::NEG_INFINITY;
+        s.output_root = Some(PathBuf::from("   "));
+        s.settings_version = 0;
+        s.sanitize();
+        assert_eq!(s.jobs, 1);
+        assert_eq!(s.max_depth, crate::types::MAX_NESTED_DEPTH);
+        assert!((s.min_free_ratio - MIN_FREE_RATIO_DEFAULT).abs() < f64::EPSILON);
+        assert!(s.output_root.is_none());
+        assert_eq!(s.settings_version, SETTINGS_VERSION);
+
+        let mut bad_cfg = Settings::default();
+        bad_cfg.min_free_ratio = f64::INFINITY;
+        let cfg = bad_cfg.to_run_config(Vec::new(), None);
+        assert!((cfg.min_free_ratio - MIN_FREE_RATIO_DEFAULT).abs() < f64::EPSILON);
     }
 }

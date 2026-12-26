@@ -33,8 +33,7 @@ pub struct QuickState {
     pub paused: AtomicBool,
     pub cancel: Mutex<CancelToken>,
     pub gate: Arc<PauseGate>,
-    pub pending_open: Mutex<Vec<crate::OpenPathsPayload>>,
-    pub frontend_ready: AtomicBool,
+    pub pending_open: crate::PendingOpenQueue,
     pub window_seq: AtomicU64,
     pub active_window_id: AtomicU64,
     pub live_windows: Mutex<HashSet<u64>>,
@@ -50,8 +49,7 @@ impl QuickState {
             paused: AtomicBool::new(false),
             cancel: Mutex::new(CancelToken::new()),
             gate: Arc::new(PauseGate::new()),
-            pending_open: Mutex::new(Vec::new()),
-            frontend_ready: AtomicBool::new(false),
+            pending_open: crate::PendingOpenQueue::new(Vec::new()),
             window_seq: AtomicU64::new(1),
             active_window_id: AtomicU64::new(0),
             live_windows: Mutex::new(HashSet::new()),
@@ -226,8 +224,12 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<(), String> {
             crate::lock(&state.quick.cancel).cancel();
             state.quick.paused.store(false, Ordering::SeqCst);
             state.quick.gate.resume();
-            state.quick.frontend_ready.store(false, Ordering::SeqCst);
-            crate::lock(&state.quick.pending_open).clear();
+            state.quick.pending_open.reset_and_clear();
+            crate::cancel_pending_conflicts_for_window(
+                &app_for_event,
+                &state,
+                crate::ConflictWindow::Quick,
+            );
             let (released, remaining) = crate::release_pending_resumes_for_owner_in_state(
                 &state,
                 crate::ResumeOwner::Quick { instance_id },
@@ -257,13 +259,11 @@ pub fn deliver_quick_open(app: &AppHandle, payload: crate::OpenPathsPayload) -> 
     }
     ensure_quick_window(app)?;
     let state = app.state::<crate::AppState>();
-    if state.quick.frontend_ready.load(Ordering::SeqCst) {
-        if let Err(error) = app.emit(EVENT_QUICK_OPEN, &payload) {
+    if let Some(ready_payload) = state.quick.pending_open.queue_unless_ready(payload) {
+        if let Err(error) = app.emit(EVENT_QUICK_OPEN, &ready_payload) {
             crate::append_log_line(&format!("推送快速解压路径失败，转入队列：{error}"));
-            crate::lock(&state.quick.pending_open).push(payload);
+            state.quick.pending_open.requeue(ready_payload);
         }
-    } else {
-        crate::lock(&state.quick.pending_open).push(payload);
     }
     Ok(())
 }
@@ -541,9 +541,7 @@ pub fn move_paths_to_trash(paths: &[PathBuf]) -> Result<usize, String> {
 
 #[tauri::command]
 pub fn quick_take_pending(state: State<'_, crate::AppState>) -> Vec<crate::OpenPathsPayload> {
-    state.quick.frontend_ready.store(true, Ordering::SeqCst);
-    let mut pending = crate::lock(&state.quick.pending_open);
-    std::mem::take(&mut *pending)
+    state.quick.pending_open.mark_ready_and_take()
 }
 
 #[tauri::command]
@@ -554,24 +552,13 @@ pub fn quick_update_options(
     delete_archive: bool,
     close_on_done: bool,
 ) -> Result<unpack::Settings, String> {
-    state.quick.open_folder.store(open_folder, Ordering::SeqCst);
-    state
-        .quick
-        .delete_archive
-        .store(delete_archive, Ordering::SeqCst);
-    state
-        .quick
-        .close_on_done
-        .store(close_on_done, Ordering::SeqCst);
-
-    let updated = {
-        let mut settings = crate::lock(&state.settings);
+    // Only mutate atomics and in-memory settings AFTER disk save succeeds so
+    // failures never leave quick-extract state diverged from settings.json.
+    let updated = crate::save_settings_with(&app, &state, false, |settings| {
         settings.quick_open_folder = open_folder;
         settings.quick_delete_archive = delete_archive;
         settings.quick_close_on_done = close_on_done;
-        settings.save()?;
-        settings.clone()
-    };
+    })?;
     let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
     Ok(updated)
 }
@@ -630,15 +617,6 @@ pub fn quick_start(
     state.quick.gate.resume();
     state.quick.paused.store(false, Ordering::SeqCst);
 
-    let _ = app.emit(
-        EVENT_QUICK_PLAN,
-        &QuickPlanPayload {
-            attempt_id,
-            scanning: true,
-            tasks: Vec::new(),
-        },
-    );
-
     let handle = app.clone();
     let recover = app.clone();
 
@@ -650,6 +628,14 @@ pub fn quick_start(
     std::thread::Builder::new()
         .name("anyzip-quick".into())
         .spawn(move || {
+            let _ = handle.emit(
+                EVENT_QUICK_PLAN,
+                &QuickPlanPayload {
+                    attempt_id,
+                    scanning: true,
+                    tasks: Vec::new(),
+                },
+            );
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let (scanned, split_index, scan_cancelled) = scan_inputs_streaming(
                     &inputs,
@@ -873,7 +859,7 @@ fn run_quick_thread(
         attempt_id,
     );
 
-    let captured = crate::lock(&outcomes).clone();
+    let captured = std::mem::take(&mut *crate::lock(&outcomes));
     crate::record_history_outcomes(&handle, &captured, "quick");
     let open_targets = if !batch_panicked && summary.cancelled == 0 {
         resolve_open_targets(&captured)
@@ -992,12 +978,8 @@ pub fn quick_resume_nested(
     state: State<'_, crate::AppState>,
     req: QuickResumeNestedRequest,
 ) -> Result<u64, String> {
-    let Some(trusted) = crate::get_pending_resume(&state, &req.resume_id) else {
-        return Err("未找到可信的中间文件记录或状态已过期，请从原始压缩包重新开始".into());
-    };
-    let Some(flight_guard) = crate::try_acquire_resume_flight(&state, &req.resume_id) else {
-        return Err("该内层续接任务正在执行，请勿重复触发".into());
-    };
+    let (trusted, flight_guard) =
+        crate::acquire_pending_resume_for_flight(&state, &req.resume_id)?;
     if state
         .quick
         .running

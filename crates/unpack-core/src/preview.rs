@@ -118,7 +118,7 @@ impl PreviewSession {
         };
         let total = all.len();
         let start = offset.min(total);
-        let end = (start + safe_limit).min(total);
+        let end = start.saturating_add(safe_limit).min(total);
         PreviewChildrenPage {
             parent_path: key,
             nodes: all[start..end].to_vec(),
@@ -476,7 +476,8 @@ where
     let dest_free = free_space(&plan.parent);
     let total_files = list.file_count();
     let total_uncompressed = list.total_uncompressed();
-    let required_space = (total_uncompressed as f64 * min_free_ratio.max(1.0)) as u64;
+    let safe_ratio = crate::settings::sanitize_min_free_ratio(min_free_ratio);
+    let required_space = (total_uncompressed as f64 * safe_ratio).clamp(0.0, u64::MAX as f64) as u64;
     let space_warning = dest_free.is_some_and(|f| total_uncompressed > 0 && f < required_space);
 
     // Build tree map + synthesize missing parent directories.
@@ -550,14 +551,13 @@ where
         );
     }
 
-    // Roll up directory sizes & file counts from bottom up.
-    let mut dir_keys: Vec<String> = nodes
+    // Roll up directory sizes & file counts from bottom up (addition/OR are commutative).
+    let file_keys: Vec<String> = nodes
         .iter()
         .filter(|(_, n)| !n.is_dir)
         .map(|(k, _)| k.clone())
         .collect();
-    dir_keys.sort();
-    for file_key in dir_keys {
+    for file_key in file_keys {
         let (fsize, fpacked, fenc) = {
             let n = &nodes[&file_key];
             (n.size, n.packed, n.encrypted)
@@ -946,5 +946,65 @@ mod tests {
             session.summary.notes
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_children_handles_extreme_offsets_without_overflow() {
+        let mut children_by_parent = HashMap::new();
+        children_by_parent.insert(
+            "docs".to_string(),
+            vec![PreviewNodeDto {
+                path: "docs/a.txt".into(),
+                name: "a.txt".into(),
+                is_dir: false,
+                size: 10,
+                packed: 10,
+                encrypted: false,
+                modified: None,
+                child_count: 0,
+                file_count: 1,
+                conflict: None,
+                existing_size: None,
+                existing_mtime_ms: None,
+            }],
+        );
+        let session = PreviewSession {
+            summary: PreviewSummaryDto {
+                preview_id: 1,
+                path: "a.zip".into(),
+                name: "a.zip".into(),
+                kind: FileKind::Archive,
+                format: Some("zip".into()),
+                archive_size: 10,
+                total_files: 1,
+                total_dirs: 1,
+                total_uncompressed: 10,
+                has_nested_archives: false,
+                size_estimate_scope: "exact".into(),
+                encrypted: false,
+                needs_password: false,
+                password_error: None,
+                dest_root: "out".into(),
+                foldered: false,
+                free_space: None,
+                required_space: 11,
+                space_warning: false,
+                conflict_count: 0,
+                conflicts_truncated: false,
+                conflicts_sample: Vec::new(),
+                split: None,
+                root_children: Vec::new(),
+                root_total: 0,
+                root_has_more: false,
+                tree_truncated: false,
+                notes: Vec::new(),
+            },
+            children_by_parent,
+        };
+        let page = session.list_children("docs", usize::MAX, usize::MAX);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.offset, 1);
+        assert!(page.nodes.is_empty());
+        assert!(!page.has_more);
     }
 }

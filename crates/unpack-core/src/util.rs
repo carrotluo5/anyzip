@@ -1284,11 +1284,17 @@ pub fn write_file(path: &Path, content: &[u8]) -> Result<()> {
     })
 }
 
+fn atomic_parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
 /// Write bytes atomically: same-directory temp file, fsync, rename (0600 on unix).
 /// A crash mid-write leaves the previous file intact instead of a truncated one —
-/// which matters for `settings.json` and `processed.json`.
+/// which matters for `settings.json`, `processed.json`, and `history.json`.
 pub fn write_file_atomic(path: &Path, content: &[u8]) -> Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = atomic_parent_dir(path);
     fs::create_dir_all(parent).map_err(|e| crate::error::UpError::Io {
         path: parent.to_path_buf(),
         source: e,
@@ -1469,6 +1475,32 @@ mod tests {
             assert_ne!(old_id.file_id, after_id.file_id);
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_file_atomic_handles_bare_filenames_and_replaces_cleanly() {
+        assert_eq!(atomic_parent_dir(Path::new("settings.json")), Path::new("."));
+        assert_eq!(
+            atomic_parent_dir(Path::new("dir/settings.json")),
+            Path::new("dir")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "anyzip-atomic-util-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("nested").join("data.json");
+        write_file_atomic(&path, br#"{"v":1}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":1}"#);
+        write_file_atomic(&path, br#"{"v":2}"#).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), br#"{"v":2}"#);
+        let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
