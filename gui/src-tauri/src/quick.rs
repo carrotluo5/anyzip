@@ -91,6 +91,14 @@ impl QuickState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickSessionOptions {
+    pub open_folder: bool,
+    pub delete_archive: bool,
+    pub close_on_done: bool,
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuickStartRequest {
@@ -182,7 +190,8 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
-    let settings_theme = crate::lock(&app.state::<crate::AppState>().settings).theme;
+    let settings_snapshot = crate::lock(&app.state::<crate::AppState>().settings).clone();
+    let settings_theme = settings_snapshot.theme;
     let window = tauri::WebviewWindowBuilder::new(
         app,
         QUICK_WINDOW_LABEL,
@@ -200,7 +209,9 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<(), String> {
     .build()
     .map_err(|e| format!("创建快速解压窗口失败：{e}"))?;
 
-    let instance_id = app.state::<crate::AppState>().quick.allocate_window_instance();
+    let state = app.state::<crate::AppState>();
+    state.quick.sync_from_settings(&settings_snapshot);
+    let instance_id = state.quick.allocate_window_instance();
     crate::apply_window_theme_to(&window, &settings_theme);
 
     let app_for_event = app.clone();
@@ -221,6 +232,8 @@ pub fn ensure_quick_window(app: &AppHandle) -> Result<(), String> {
         tauri::WindowEvent::Destroyed => {
             let state = app_for_event.state::<crate::AppState>();
             state.quick.mark_window_destroyed(instance_id);
+            let persisted = crate::lock(&state.settings).clone();
+            state.quick.sync_from_settings(&persisted);
             crate::lock(&state.quick.cancel).cancel();
             state.quick.paused.store(false, Ordering::SeqCst);
             state.quick.gate.resume();
@@ -546,21 +559,27 @@ pub fn quick_take_pending(state: State<'_, crate::AppState>) -> Vec<crate::OpenP
 
 #[tauri::command]
 pub fn quick_update_options(
-    app: AppHandle,
     state: State<'_, crate::AppState>,
     open_folder: bool,
     delete_archive: bool,
     close_on_done: bool,
-) -> Result<unpack::Settings, String> {
-    // Only mutate atomics and in-memory settings AFTER disk save succeeds so
-    // failures never leave quick-extract state diverged from settings.json.
-    let updated = crate::save_settings_with(&app, &state, false, |settings| {
-        settings.quick_open_folder = open_folder;
-        settings.quick_delete_archive = delete_archive;
-        settings.quick_close_on_done = close_on_done;
-    })?;
-    let _ = app.emit(EVENT_SETTINGS_CHANGED, &updated);
-    Ok(updated)
+) -> Result<QuickSessionOptions, String> {
+    // Session-scoped only: never silently overwrite persistent global defaults
+    // in settings.json from the compact quick-extract popup.
+    state.quick.open_folder.store(open_folder, Ordering::SeqCst);
+    state
+        .quick
+        .delete_archive
+        .store(delete_archive, Ordering::SeqCst);
+    state
+        .quick
+        .close_on_done
+        .store(close_on_done, Ordering::SeqCst);
+    Ok(QuickSessionOptions {
+        open_folder,
+        delete_archive,
+        close_on_done,
+    })
 }
 
 #[tauri::command]
@@ -1711,5 +1730,27 @@ mod tests {
         let brief_u = outcome_to_brief(unknown, None);
         assert!(brief_u.format.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quick_session_options_do_not_mutate_settings_and_reset_on_sync() {
+        let mut settings = unpack::Settings::default();
+        settings.quick_open_folder = false;
+        settings.quick_delete_archive = false;
+        settings.quick_close_on_done = false;
+
+        let quick = QuickState::new(&settings);
+        quick.open_folder.store(true, Ordering::SeqCst);
+        quick.delete_archive.store(true, Ordering::SeqCst);
+        quick.close_on_done.store(true, Ordering::SeqCst);
+
+        assert!(!settings.quick_open_folder);
+        assert!(!settings.quick_delete_archive);
+        assert!(!settings.quick_close_on_done);
+
+        quick.sync_from_settings(&settings);
+        assert!(!quick.open_folder.load(Ordering::SeqCst));
+        assert!(!quick.delete_archive.load(Ordering::SeqCst));
+        assert!(!quick.close_on_done.load(Ordering::SeqCst));
     }
 }

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { ConflictPromptDto } from "../types";
+import { compareConflictMtimeSeconds } from "../task-logic";
 import { basename, formatTimestamp, humanBytes, isComposingKeyEvent } from "../utils";
 import { AlertTriangleIcon } from "./Icons";
 
@@ -76,14 +77,9 @@ export function ConflictDialog({ prompt, onResolve }: ConflictDialogProps) {
   if (!prompt) return null;
 
   const isTypeConflict = prompt.kind !== "file_vs_file";
-  const incomingNewer =
-    prompt.incomingMtimeMs != null &&
-    prompt.existingMtimeMs != null &&
-    prompt.incomingMtimeMs > prompt.existingMtimeMs;
-  const existingNewer =
-    prompt.incomingMtimeMs != null &&
-    prompt.existingMtimeMs != null &&
-    prompt.existingMtimeMs > prompt.incomingMtimeMs;
+  const mtimeCmp = compareConflictMtimeSeconds(prompt.incomingMtimeMs, prompt.existingMtimeMs);
+  const incomingNewer = mtimeCmp === "incoming";
+  const existingNewer = mtimeCmp === "existing";
   const incomingLarger = !isTypeConflict && prompt.incomingSize > prompt.existingSize;
   const existingLarger = !isTypeConflict && prompt.existingSize > prompt.incomingSize;
 
@@ -176,12 +172,17 @@ export function ConflictDialog({ prompt, onResolve }: ConflictDialogProps) {
           </button>
           <div className="btn-group">
             <button
-              ref={safeDefaultBtnRef}
               type="button"
-              className="btn-soft sm"
-              onClick={() => onResolve(prompt.id, "skip", applyToBatch)}
+              className="btn-danger-soft sm"
+              disabled={isTypeConflict}
+              title={
+                applyToBatch
+                  ? "将覆盖本批次所有同类冲突的已有文件（不可撤销）"
+                  : "覆盖目标已有文件（不可撤销）"
+              }
+              onClick={() => onResolve(prompt.id, "overwrite", applyToBatch)}
             >
-              跳过（保留原文件）
+              {applyToBatch ? "批量覆盖" : "覆盖"}
             </button>
             <button
               type="button"
@@ -191,12 +192,12 @@ export function ConflictDialog({ prompt, onResolve }: ConflictDialogProps) {
               自动重命名
             </button>
             <button
+              ref={safeDefaultBtnRef}
               type="button"
               className="btn-primary sm"
-              disabled={isTypeConflict}
-              onClick={() => onResolve(prompt.id, "overwrite", applyToBatch)}
+              onClick={() => onResolve(prompt.id, "skip", applyToBatch)}
             >
-              覆盖
+              跳过（保留原文件）
             </button>
           </div>
         </div>

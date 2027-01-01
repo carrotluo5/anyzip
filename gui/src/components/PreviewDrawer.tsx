@@ -27,8 +27,9 @@ interface PreviewDrawerProps {
   path: string | null;
   layout: LayoutMode;
   outputRoot: string | null;
+  running?: boolean;
   onClose: () => void;
-  onExtractNow: (path: string) => void;
+  onExtractNow: (path: string, passwordOverride?: string | null) => void;
 }
 
 interface FolderCache {
@@ -58,6 +59,7 @@ export function PreviewDrawer({
   path,
   layout,
   outputRoot,
+  running = false,
   onClose,
   onExtractNow,
 }: PreviewDrawerProps) {
@@ -74,6 +76,8 @@ export function PreviewDrawer({
   const activeIdRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
   const loadingRef = useRef(false);
+  const pendingAttemptPwRef = useRef<string | null>(null);
+  const unlockedPwRef = useRef<string | null>(null);
 
   useEffect(() => {
     loadingRef.current = loading;
@@ -81,6 +85,8 @@ export function PreviewDrawer({
 
   const cleanupSession = useCallback(() => {
     requestSeqRef.current += 1;
+    pendingAttemptPwRef.current = null;
+    unlockedPwRef.current = null;
     const id = activeIdRef.current;
     const wasLoading = loadingRef.current;
     activeIdRef.current = null;
@@ -95,6 +101,8 @@ export function PreviewDrawer({
   const startPreview = useCallback(
     async (targetPath: string, passwordOverride?: string | null) => {
       cleanupSession();
+      pendingAttemptPwRef.current =
+        passwordOverride && passwordOverride.length > 0 ? passwordOverride : null;
       const seq = requestSeqRef.current;
       loadingRef.current = true;
       setLoading(true);
@@ -144,6 +152,7 @@ export function PreviewDrawer({
         const uReady = await listen<PreviewSummaryDto>("anyzip://preview-ready", (ev) => {
           if (disposed || ev.payload.previewId !== activeIdRef.current) return;
           const s = ev.payload;
+          unlockedPwRef.current = s.needsPassword ? null : pendingAttemptPwRef.current;
           setSummary(s);
           setLoading(false);
           setProgress(null);
@@ -162,6 +171,8 @@ export function PreviewDrawer({
 
         const uErr = await listen<PreviewErrorPayload>("anyzip://preview-error", (ev) => {
           if (disposed || ev.payload.previewId !== activeIdRef.current) return;
+          pendingAttemptPwRef.current = null;
+          unlockedPwRef.current = null;
           setLoading(false);
           setProgress(null);
           setErrorMsg(ev.payload.cancelled ? "已取消预览" : ev.payload.message);
@@ -386,12 +397,17 @@ export function PreviewDrawer({
             <button
               type="button"
               className="btn-primary sm"
+              disabled={running}
+              title={running ? "当前批次正在运行，请等待完成后再解压" : undefined}
               onClick={() => {
+                if (running) return;
+                const pwToPass =
+                  unlockedPwRef.current ?? (summary?.needsPassword && pw.length > 0 ? pw : null);
                 onClose();
-                onExtractNow(path);
+                onExtractNow(path, pwToPass);
               }}
             >
-              直接解压此项
+              {running ? "当前批次进行中…" : "直接解压此项"}
             </button>
           ) : null}
         </div>

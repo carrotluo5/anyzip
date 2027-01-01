@@ -993,7 +993,6 @@ export function SettingsDrawer({
         width={460}
         closeOnEscape={!licenseOpen}
         onClose={onClose}
-        headerExtra={<span className="sd-badge ok">自动保存</span>}
       >
         <div className="sd-root" ref={rootRef}>
           {/* 顶部吸顶快捷导航 */}
@@ -1006,7 +1005,10 @@ export function SettingsDrawer({
                 aria-current={activeSection === item.key ? "location" : undefined}
                 onClick={() => scrollToSection(item.key)}
               >
-                {item.label}
+                <span>{item.label}</span>
+                {item.key === "updates" && updateInfo?.hasUpdate ? (
+                  <span className="sd-nav-dot" aria-label="有可用更新" />
+                ) : null}
               </button>
             ))}
           </nav>
@@ -1282,7 +1284,7 @@ export function SettingsDrawer({
                 />
                 <ToggleRow
                   label="跳过已成功处理的文件"
-                  hint="按 processed.json 指纹跳过历史已解压文件"
+                  hint="按本地记录指纹跳过历史已解压文件"
                   checked={settings.skipProcessed}
                   onChange={(v) => commitImmediate({ skipProcessed: v })}
                 />
@@ -1484,7 +1486,6 @@ export function SettingsDrawer({
           <section className="sd-group" data-sd-section="updates">
             <div className="sd-group-head">
               <h3 className="sd-group-title">软件更新</h3>
-              <span className="sd-group-meta mono">v{currentVer}</span>
             </div>
             <div className="sd-card">
               <div className="sd-row">
@@ -1493,7 +1494,11 @@ export function SettingsDrawer({
                     当前版本 <span className="mono">v{currentVer}</span>
                   </div>
                   <div className="sd-hint">
-                    来源：{updateConfig?.repo ?? "carrotluo5/anyzip"} · 默认优先加速镜像，GitHub 兜底
+                    <div>来源：{updateConfig?.repo ?? "carrotluo5/anyzip"}</div>
+                    <div>
+                      <span className="sd-nowrap">默认优先加速镜像</span>，
+                      <span className="sd-nowrap">GitHub 兜底</span>
+                    </div>
                   </div>
                 </div>
                 <button

@@ -415,6 +415,32 @@ export function hasActionableWarnings(warnings?: readonly string[] | null): bool
   return warnings.some((w) => !w.startsWith("使用候选密码"));
 }
 
+/// Lock quick-extract popup checkboxes once the current batch has settled with
+/// no retry/resume/follow-up action left, so users never toggle options thinking
+/// they will retroactively run on an already-finished task.
+export function isQuickOptionsLocked(opts: {
+  running: boolean;
+  hasDone: boolean;
+  hasPendingRetryAction: boolean;
+}): boolean {
+  return !opts.running && opts.hasDone && !opts.hasPendingRetryAction;
+}
+
+/// Compare two file modification timestamps at whole-second precision to match
+/// `formatTimestamp` display strings (prevents contradicting `较新` chips on
+/// sub-second differences).
+export function compareConflictMtimeSeconds(
+  incomingMtimeMs: number | null | undefined,
+  existingMtimeMs: number | null | undefined,
+): "incoming" | "existing" | "same" {
+  if (incomingMtimeMs == null || existingMtimeMs == null) return "same";
+  const inSec = Math.floor(incomingMtimeMs / 1000);
+  const exSec = Math.floor(existingMtimeMs / 1000);
+  if (inSec > exSec) return "incoming";
+  if (exSec > inSec) return "existing";
+  return "same";
+}
+
 /// Strict guard for auto-closing the quick-extract popup: forbid auto-close on
 /// any unresolved issue (partial success, skips, integrity warnings, cleanup
 /// warnings, missing passwords, failures, cancellations, or trash errors).

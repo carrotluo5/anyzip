@@ -6,7 +6,6 @@ import {
   ChevronDownIcon,
   EyeIcon,
   FolderIcon,
-  KeyIcon,
   LockIcon,
   PlusIcon,
   RefreshIcon,
@@ -347,25 +346,15 @@ export function QueueCanvas({
             </button>
           </div>
 
-          <button
-            type="button"
-            className="meta-pill"
-            onClick={() => {
-              setPopover(null);
-              onOpenPasswords();
-            }}
-          >
-            <KeyIcon size={13} />
-            <span>密码库 · {passwordCount}</span>
-          </button>
-
           <label className="meta-pill toggle" title="开启后，拖入或选择文件将立即开始解压">
             <input
               type="checkbox"
               checked={autoStart}
               onChange={(e) => onAutoStartChange(e.target.checked)}
             />
-            <span className={`pill-dot${autoStart ? " on" : ""}`} />
+            <span className={`meta-switch${autoStart ? " on" : ""}`} aria-hidden="true">
+              <span className="meta-switch-thumb" />
+            </span>
             <span>拖入自动开始</span>
           </label>
         </div>
@@ -378,7 +367,7 @@ export function QueueCanvas({
     { id: "all", label: "全部", count: bucketCounts.all },
     { id: "queued", label: "待处理", count: bucketCounts.queued },
     { id: "running", label: "进行中", count: bucketCounts.running },
-    { id: "done", label: "已完成", count: bucketCounts.done },
+    { id: "done", label: "已结束", count: bucketCounts.done },
     { id: "issue", label: "异常", count: bucketCounts.issue },
   ];
 
@@ -480,12 +469,56 @@ export function QueueCanvas({
       {running || summary ? (
         <div className="batch-strip">
           <div className="batch-track">
-            <div
-              className={`batch-fill${running && !batchProgress.known ? " indeterminate" : ""}`}
-              style={
-                batchProgress.known || !running ? { width: `${batchProgress.percent}%` } : undefined
+            {(() => {
+              const totalCount =
+                counts.success +
+                counts.partial_success +
+                counts.needs_password +
+                counts.failed +
+                counts.skipped +
+                counts.cancelled;
+              const hasMixedOutcome =
+                !running &&
+                totalCount > 0 &&
+                (counts.failed > 0 ||
+                  counts.partial_success > 0 ||
+                  counts.needs_password > 0 ||
+                  counts.skipped > 0 ||
+                  counts.cancelled > 0);
+              if (hasMixedOutcome) {
+                const segs: Array<{ cls: string; count: number }> = [
+                  { cls: "ok", count: counts.success },
+                  { cls: "warn", count: counts.partial_success + counts.needs_password },
+                  { cls: "bad", count: counts.failed },
+                  { cls: "muted", count: counts.skipped + counts.cancelled },
+                ];
+                return (
+                  <div className="batch-segments">
+                    {segs
+                      .filter((s) => s.count > 0)
+                      .map((s) => (
+                        <div
+                          key={s.cls}
+                          className={`batch-seg ${s.cls}`}
+                          style={{ width: `${(s.count / totalCount) * 100}%` }}
+                        />
+                      ))}
+                  </div>
+                );
               }
-            />
+              return (
+                <div
+                  className={`batch-fill${running && !batchProgress.known ? " indeterminate" : ""}${
+                    !running && counts.success > 0 && totalCount === counts.success ? " is-ok" : ""
+                  }`}
+                  style={
+                    batchProgress.known || !running
+                      ? { width: `${batchProgress.percent}%` }
+                      : undefined
+                  }
+                />
+              );
+            })()}
           </div>
           <div className="batch-meta">
             <span className="batch-activity" title={activity}>
@@ -495,7 +528,7 @@ export function QueueCanvas({
                   : batchProgress.waitingInput && !throughputText.includes("其余任务进行中")
                     ? "等待冲突选择…"
                     : activity || "正在处理队列…"
-                : "批次已完成"}
+                : "批次已结束"}
             </span>
             <div className="batch-stats">
               {batchProgress.total > 0 ? (

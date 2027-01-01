@@ -2310,8 +2310,16 @@ export default function App() {
         path={previewPath}
         layout={settings.layout}
         outputRoot={settings.outputRoot}
+        running={running}
         onClose={() => setPreviewPath(null)}
-        onExtractNow={(p) => void startPaths([p])}
+        onExtractNow={(p, pwOverride) =>
+          void startPaths(
+            [p],
+            pwOverride && pwOverride.length > 0
+              ? { passwordOverride: pwOverride, rememberPasswordOverride: false }
+              : undefined,
+          )
+        }
       />
 
       <ConflictDialog prompt={conflictPrompt} onResolve={handleResolveConflict} />

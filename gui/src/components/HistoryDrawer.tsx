@@ -322,7 +322,7 @@ export function HistoryDrawer({
             className={`drawer-foot-status${feedback ? ` ${feedback.tone}` : ""}`}
             aria-live="polite"
           >
-            {feedback ? feedback.text : "不影响 processed.json 跳过记录或已解压文件"}
+            {feedback ? feedback.text : "不影响跳过记录或已解压文件"}
           </span>
           <span className="drawer-foot-hint mono">
             {isFiltered ? `${filtered.length} / ${records.length}` : `${records.length}`} 条
@@ -384,9 +384,11 @@ export function HistoryDrawer({
                 </button>
               ))}
             </div>
-            <span className="history-count-label">
-              {isFiltered ? `显示 ${filtered.length} / ${records.length}` : `共 ${records.length} 条`}
-            </span>
+            {isFiltered ? (
+              <span className="history-count-label">
+                显示 {filtered.length} / {records.length}
+              </span>
+            ) : null}
           </div>
         </div>
 
@@ -474,7 +476,7 @@ export function HistoryDrawer({
                         {rec.sourceName}
                       </span>
                       {rec.relatedCount > 1 ? (
-                        <span className="task-tag">分卷 {rec.relatedCount}</span>
+                        <span className="task-tag">{rec.relatedCount} 卷</span>
                       ) : null}
                       {rec.sourceWindow === "quick" ? (
                         <span className="task-tag">小窗</span>

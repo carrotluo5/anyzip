@@ -30,6 +30,9 @@
 }
 
 .sd-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   flex-shrink: 0;
   border: 1px solid transparent;
   background: transparent;
@@ -44,6 +47,14 @@
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
 }
 
+.sd-nav-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  flex-shrink: 0;
+}
+
 .sd-nav-btn:hover {
   background: var(--surface-hover);
   color: var(--text);
@@ -51,9 +62,14 @@
 
 .sd-nav-btn.is-active {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
   border-color: transparent;
   font-weight: 600;
+}
+
+.sd-nav-btn:active:not(:disabled),
+.sd-seg-btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.975);
 }
 
 /* ================= Section & Card Hierarchy ================= */
@@ -119,7 +135,7 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  flex: 1 1 180px;
+  flex: 1 1 220px;
 }
 
 .sd-label {
@@ -133,6 +149,11 @@
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--text-muted);
+  text-wrap: pretty;
+}
+
+.sd-nowrap {
+  white-space: nowrap;
 }
 
 .sd-muted-sm {
@@ -160,7 +181,7 @@
 
 .sd-badge.accent {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sd-badge.warn {
@@ -556,7 +577,7 @@
 
 .sd-feedback.info {
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sd-banner .link-btn {
@@ -593,11 +614,12 @@
   padding: 11px 12px;
   border-radius: 9px;
   background: var(--input-bg);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
 }
 
 :root[data-theme="light"] .sd-root .sd-update-box {
   background: var(--surface);
+  border-color: var(--border);
 }
 
 .sd-update-head {
@@ -618,7 +640,7 @@
 
 .sd-update-ver {
   font-weight: 600;
-  color: var(--accent);
+  color: var(--accent-text);
 }
 
 .sd-update-notes-wrap {

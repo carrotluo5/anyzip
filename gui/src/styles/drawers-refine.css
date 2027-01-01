@@ -145,6 +145,12 @@
   background: var(--bad-soft);
 }
 
+.drawer-panel[data-drawer-panel] .icon-btn:active:not(:disabled),
+.logs-wrap-btn:active:not(:disabled),
+.logs-jump-btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.97);
+}
+
 .drawer-panel[data-drawer-panel] .btn-ghost.is-confirming {
   color: var(--bad);
   background: var(--bad-soft);
@@ -340,9 +346,9 @@
 }
 
 .logs-wrap-btn.active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  border-color: rgba(59, 130, 246, 0.25);
+  background: var(--surface-hover);
+  color: var(--text);
+  border-color: var(--border-strong);
 }
 
 .logs-viewer-wrap {
@@ -403,10 +409,10 @@
 
 .logs-lineno {
   text-align: right;
-  font-size: 10.5px;
-  line-height: 1.72;
+  font-size: 11px;
+  line-height: 1.65;
   color: var(--text-muted);
-  opacity: 0.6;
+  opacity: 0.85;
   font-variant-numeric: tabular-nums;
   user-select: none;
 }
@@ -445,7 +451,7 @@
 .logs-row .log-stamp {
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
-  opacity: 0.85;
+  opacity: 1;
 }
 
 .logs-jump-btn {
@@ -479,9 +485,9 @@
   height: 16px;
   line-height: 16px;
   border-radius: 999px;
-  background: var(--accent);
+  background: var(--accent-fill);
   color: #fff;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
@@ -586,7 +592,7 @@
   border-radius: 10px;
   background: var(--surface-subtle);
   border: 1px solid var(--border);
-  border-left-width: 3px;
+  border-left-width: 2px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -632,6 +638,7 @@
 
 .drawer-panel[data-drawer-panel] .history-title-row .stat-chip {
   flex-shrink: 0;
+  font-weight: 600;
 }
 
 .drawer-panel[data-drawer-panel] .history-name {
@@ -645,7 +652,7 @@
 }
 
 .drawer-panel[data-drawer-panel] .history-time {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;

@@ -22,6 +22,7 @@ import {
   computeBatchPercent,
   groupOpenPayloadsByLayout,
   hasActionableWarnings,
+  isQuickOptionsLocked,
   mergeQuickOutcomesWithRetainedPending,
   mergeQuickResumeOutcome,
   passwordToSubmit,
@@ -1004,18 +1005,20 @@ export default function QuickExtractApp() {
     setDeleteArchive(next.deleteArchive);
     setCloseOnDone(next.closeOnDone);
     try {
-      const saved = await invoke<Settings>("quick_update_options", next);
-      const norm = normalizeSettings(saved);
-      setSettings(norm);
+      const saved = await invoke<{
+        openFolder: boolean;
+        deleteArchive: boolean;
+        closeOnDone: boolean;
+      }>("quick_update_options", next);
       if (optionsRef.current === next) {
         optionsRef.current = {
-          openFolder: norm.quickOpenFolder,
-          deleteArchive: norm.quickDeleteArchive,
-          closeOnDone: norm.quickCloseOnDone,
+          openFolder: saved.openFolder,
+          deleteArchive: saved.deleteArchive,
+          closeOnDone: saved.closeOnDone,
         };
-        setOpenFolder(norm.quickOpenFolder);
-        setDeleteArchive(norm.quickDeleteArchive);
-        setCloseOnDone(norm.quickCloseOnDone);
+        setOpenFolder(saved.openFolder);
+        setDeleteArchive(saved.deleteArchive);
+        setCloseOnDone(saved.closeOnDone);
       }
     } catch (error) {
       if (optionsRef.current === next) {
@@ -1386,6 +1389,20 @@ export default function QuickExtractApp() {
                         ? "解压完成"
                         : "已完成"
         : "准备就绪";
+
+  const hasPendingRetryAction =
+    needsPwOutcomes.length > 0 ||
+    failedOutcomes.length > 0 ||
+    Boolean(pendingNestedOutcome) ||
+    Boolean(selectedRestartPath) ||
+    Boolean(failedFollowup) ||
+    queuedFollowupCount > 0 ||
+    filteringFollowup;
+  const optionsLocked = isQuickOptionsLocked({
+    running,
+    hasDone: Boolean(donePayload),
+    hasPendingRetryAction,
+  });
 
   const showCustomBar = isWindowsAgent();
   const trashLabel = isMacAgent() ? "废纸篓" : "回收站";
@@ -1776,19 +1793,28 @@ export default function QuickExtractApp() {
           </div>
         ) : null}
 
-        <div className="quick-options">
+        <div className={`quick-options${optionsLocked ? " is-locked" : ""}`}>
+          <div className="quick-options-hint">
+            {optionsLocked
+              ? "本次已结束 · 长期默认可在主窗口「设置」调整"
+              : "仅本次生效 · 长期默认见主窗口「设置」"}
+          </div>
           <label className="quick-check">
             <input
               type="checkbox"
               checked={openFolder}
+              disabled={optionsLocked}
               onChange={(e) => void updateOptions({ openFolder: e.target.checked })}
             />
             <span>解压后打开文件夹</span>
           </label>
-          <label className="quick-check">
+          <label
+            className={`quick-check${deleteArchive && !optionsLocked ? " is-danger" : ""}`}
+          >
             <input
               type="checkbox"
               checked={deleteArchive}
+              disabled={optionsLocked}
               onChange={(e) => void updateOptions({ deleteArchive: e.target.checked })}
             />
             <span>解压后删除压缩文件（移至{trashLabel}）</span>
@@ -1797,6 +1823,7 @@ export default function QuickExtractApp() {
             <input
               type="checkbox"
               checked={closeOnDone}
+              disabled={optionsLocked}
               onChange={(e) => void updateOptions({ closeOnDone: e.target.checked })}
             />
             <span>完成后自动关闭窗口</span>

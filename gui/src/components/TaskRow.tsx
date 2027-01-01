@@ -306,7 +306,7 @@ export const TaskRow = memo(function TaskRow({
                       : splitGroup.expectedVolumes
                         ? `缺卷 ${splitGroup.volumes.length}/${splitGroup.expectedVolumes}`
                         : "缺卷"
-                    : `分卷 · ${splitGroup.volumes.length} 卷`}
+                    : `${splitGroup.volumes.length} 卷`}
                 </span>
                 <ChevronDownIcon size={11} className={volumesOpen ? "rot180" : ""} />
               </button>

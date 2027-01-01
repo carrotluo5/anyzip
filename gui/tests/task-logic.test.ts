@@ -4,12 +4,14 @@ import test from "node:test";
 import {
   FINISHED_TASK_RESET,
   canAutoCloseQuickPopup,
+  compareConflictMtimeSeconds,
   computeMainBatchProgress,
   displayVersion,
   finishedPercent,
   groupOpenPayloadsByLayout,
   isHistorySkipReason,
   isPasswordEmpty,
+  isQuickOptionsLocked,
   mergeOpenPayloads,
   mergeQuickOutcomesWithRetainedPending,
   mergeQuickResumeOutcome,
@@ -392,4 +394,37 @@ test("R08 A: computeMainBatchProgress keeps settled snapshot consistent after re
   assert.equal(progCleared.total, 0);
   assert.equal(progCleared.settled, 0);
   assert.equal(progCleared.known, false);
+});
+
+test("oil-ux: isQuickOptionsLocked locks only settled batches without pending actions", () => {
+  assert.equal(
+    isQuickOptionsLocked({ running: true, hasDone: false, hasPendingRetryAction: false }),
+    false,
+  );
+  assert.equal(
+    isQuickOptionsLocked({ running: true, hasDone: true, hasPendingRetryAction: false }),
+    false,
+  );
+  assert.equal(
+    isQuickOptionsLocked({ running: false, hasDone: false, hasPendingRetryAction: false }),
+    false,
+  );
+  assert.equal(
+    isQuickOptionsLocked({ running: false, hasDone: true, hasPendingRetryAction: true }),
+    false,
+  );
+  assert.equal(
+    isQuickOptionsLocked({ running: false, hasDone: true, hasPendingRetryAction: false }),
+    true,
+  );
+});
+
+test("oil-ux: compareConflictMtimeSeconds aligns comparisons to whole-second display", () => {
+  const base = Date.UTC(2027, 0, 2, 3, 32, 11, 120);
+  assert.equal(compareConflictMtimeSeconds(base + 800, base), "same");
+  assert.equal(compareConflictMtimeSeconds(base, base + 800), "same");
+  assert.equal(compareConflictMtimeSeconds(base + 1000, base), "incoming");
+  assert.equal(compareConflictMtimeSeconds(base, base + 1000), "existing");
+  assert.equal(compareConflictMtimeSeconds(null, base), "same");
+  assert.equal(compareConflictMtimeSeconds(base, undefined), "same");
 });

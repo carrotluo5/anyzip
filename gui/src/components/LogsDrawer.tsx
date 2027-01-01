@@ -63,7 +63,8 @@ function lineTone(line: string): LineTone {
     line.includes("成功") ||
     line.includes("已添加") ||
     line.includes("已恢复") ||
-    line.includes("已开启")
+    line.includes("已开启") ||
+    lower.includes("[ok]")
   ) {
     return "ok";
   }
@@ -298,6 +299,7 @@ export function LogsDrawer({
           >
             <FolderIcon size={15} />
           </button>
+          <span className="drawer-head-divider" aria-hidden="true" />
           <button
             type="button"
             className="icon-btn danger"
